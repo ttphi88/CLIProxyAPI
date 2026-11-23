@@ -74,3 +74,13 @@ This checkout is Phi's fork `github.com/ttphi88/CLIProxyAPI` (remote `origin`); 
 - Keep upstream files close to upstream: put fork code in new files, and keep edits to upstream files to a few lines so rebases stay easy.
 - Tests without the script: `go test ./internal/reqlogdb/ ./internal/logging/ ./internal/api/...` and `go build ./cmd/...`. The SQLite driver needs CGO (`CGO_ENABLED=1`, a C compiler). The image also contains `/usr/local/bin/reqlog`.
 - Deployment (Phi's zbook) loads the saved image as user `phi` and runs the stack in Phi's `cliproxy` repo; agents in this repo don't deploy. Never commit configs, auth files, request-log databases or `.bench/`.
+
+### Verification
+
+`scripts/custom-verify.sh` proves the fork's behaviour with one command. Run it before you report a change done; review agents run it too.
+
+- `scripts/custom-verify.sh check`: gofmt, go vet and the tests for the fork's code, and `go build ./cmd/...`.
+- `scripts/custom-verify.sh smoke`: builds the proxy, starts it against `scripts/verify/mockupstream` with `CPA_REQUEST_LOG_DB` set, sends requests through it and reads them back with `reqlog`. It checks that unauthenticated requests get 401, bodies rebuild byte for byte, the logged response equals what the client got, keys are masked, and a failed request keeps the upstream error. No accounts needed.
+- `scripts/custom-verify.sh` runs both. Each check prints a PASS or FAIL line; the last line is `RESULT: PASS` or `RESULT: FAIL` with the evidence folder (default `${TMPDIR:-/tmp}/cpa-verify/<time>-<commit>`, outside the repo). Exit code 0 means every check passed.
+- Without Go and a C compiler, the script runs itself in `golang:1.26-bookworm` with podman or docker; `CPA_VERIFY_CONTAINER=1` forces that.
+- Never weaken an assertion to make a run pass. When upstream behaviour changes what the smoke sees, fix the script in a `local:` commit and say why.
