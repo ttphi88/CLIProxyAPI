@@ -11,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keypolicy"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // admitKeyPolicy checks the model the client sent, and that the body names
@@ -44,9 +45,11 @@ func refusedStream(msg *interfaces.ErrorMessage) (<-chan []byte, <-chan *interfa
 }
 
 // keyPolicyRefusal replaces CPA's "no account" error with 429
-// key_reserve_exhausted when the key's reserve blocked the accounts.
-func keyPolicyRefusal(gate *keypolicy.Gate, errMsg *interfaces.ErrorMessage, err error, providers []string, model string) *interfaces.ErrorMessage {
-	if refusal := gate.Refusal(err, providers, model); refusal != nil {
+// key_reserve_exhausted when the key's reserve blocked the accounts that could
+// serve the request. format is the SourceFormat of the options the selection
+// ran with.
+func keyPolicyRefusal(gate *keypolicy.Gate, errMsg *interfaces.ErrorMessage, err error, format sdktranslator.Format, providers []string, model string) *interfaces.ErrorMessage {
+	if refusal := gate.Refusal(err, format, providers, model); refusal != nil {
 		return refusal
 	}
 	return errMsg

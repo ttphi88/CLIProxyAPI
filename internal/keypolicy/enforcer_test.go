@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 const (
@@ -202,7 +203,7 @@ func TestGateRefusal(t *testing.T) {
 		return &Gate{policy: p, now: func() time.Time { return testNow }, accounts: list(accts...)}
 	}
 
-	refusal := newGate(guestPolicy, a, c).Refusal(noAccount, []string{"claude"}, "gpt-6-luna")
+	refusal := newGate(guestPolicy, a, c).Refusal(noAccount, sdktranslator.FormatOpenAI, []string{"claude"}, "gpt-6-luna")
 	if refusal == nil || refusal.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("refusal = %+v, want 429", refusal)
 	}
@@ -216,14 +217,14 @@ func TestGateRefusal(t *testing.T) {
 		t.Fatalf("message %q must give the count, the reserve and the reset time, never account names", body.Error.Message)
 	}
 
-	if newGate(guestPolicy, b, c).Refusal(noAccount, nil, "m") != nil {
+	if newGate(guestPolicy, b, c).Refusal(noAccount, sdktranslator.FormatOpenAI, nil, "m") != nil {
 		t.Fatal("CPA's own error must stand when the gate blocked no account")
 	}
-	if newGate(guestPolicy, a).Refusal(errors.New("upstream 500"), nil, "m") != nil {
+	if newGate(guestPolicy, a).Refusal(errors.New("upstream 500"), sdktranslator.FormatOpenAI, nil, "m") != nil {
 		t.Fatal("only no-account selection errors become key_reserve_exhausted")
 	}
 	var nilGate *Gate
-	if nilGate.Refusal(noAccount, nil, "m") != nil {
+	if nilGate.Refusal(noAccount, sdktranslator.FormatOpenAI, nil, "m") != nil {
 		t.Fatal("a nil gate never refuses")
 	}
 
@@ -231,20 +232,20 @@ func TestGateRefusal(t *testing.T) {
 	both := guestPolicy
 	both.Reserves = []Reserve{{WindowWeekly, 20}, {WindowFiveHour, 10}}
 	twoWindows := account("claude", testNow, claudeSignals("0.90", "0.95", testNow.Add(10*time.Hour), testNow.Add(3*time.Hour)))
-	if got := newGate(both, twoWindows).Refusal(noAccount, nil, "m").Headers.Get("Retry-After"); got != "36000" {
+	if got := newGate(both, twoWindows).Refusal(noAccount, sdktranslator.FormatOpenAI, nil, "m").Headers.Get("Retry-After"); got != "36000" {
 		t.Fatalf("Retry-After = %s, want 36000 (the later 10-hour weekly reset)", got)
 	}
 
 	// Another account's cooldown that ends sooner wins.
 	sooner := retryAfterError{base: &coreauth.Error{Code: "auth_unavailable"}, after: "60"}
-	if got := newGate(guestPolicy, a).Refusal(sooner, nil, "m").Headers.Get("Retry-After"); got != "60" {
+	if got := newGate(guestPolicy, a).Refusal(sooner, sdktranslator.FormatOpenAI, nil, "m").Headers.Get("Retry-After"); got != "60" {
 		t.Fatalf("Retry-After = %s, want the error's own 60", got)
 	}
 
 	// An account refused for unknown quota has no reset time; with no time the header is left out.
 	deny := guestPolicy
 	deny.UnknownQuota = UnknownDeny
-	refusal = newGate(deny, c).Refusal(noAccount, nil, "m")
+	refusal = newGate(deny, c).Refusal(noAccount, sdktranslator.FormatOpenAI, nil, "m")
 	if refusal == nil || refusal.Headers.Get("Retry-After") != "" {
 		t.Fatalf("unknown-quota refusal = %+v, want 429 without Retry-After", refusal)
 	}

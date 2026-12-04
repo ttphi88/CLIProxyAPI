@@ -147,7 +147,7 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
-		errMsg = keyPolicyRefusal(keyGate, errMsg, err, providers, normalizedModel) // fork: client-key policy
+		errMsg = keyPolicyRefusal(keyGate, errMsg, err, opts.SourceFormat, providers, normalizedModel) // fork: client-key policy
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}
@@ -245,7 +245,7 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
-		errMsg = keyPolicyRefusal(keyGate, errMsg, err, providers, normalizedModel) // fork: client-key policy
+		errMsg = keyPolicyRefusal(keyGate, errMsg, err, opts.SourceFormat, providers, normalizedModel) // fork: client-key policy
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}
