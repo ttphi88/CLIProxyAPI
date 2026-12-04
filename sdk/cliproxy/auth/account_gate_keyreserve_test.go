@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // idExecutor answers every request with the ID of the account it ran on.
@@ -65,7 +66,7 @@ func gateFor(t *testing.T, manager *coreauth.Manager, key string, reservePercent
 	if _, err := store.Put(keypolicy.PolicyID{Hash: keypolicy.HashKey(key)}, policy, 0); err != nil {
 		t.Fatal(err)
 	}
-	gate, refusal := keypolicy.NewEnforcer(store).Admit(key, model, manager.AccountsForModel)
+	gate, refusal := keypolicy.NewEnforcer(store).Admit(key, model, nil, manager.AccountsForModel)
 	if refusal != nil || gate == nil {
 		t.Fatalf("Admit = %v, %+v; want a gate", gate, refusal)
 	}
@@ -183,5 +184,28 @@ func TestKeyReserveRefusalUsesAccountsServingTheModel(t *testing.T) {
 	}
 	if got := len(manager.AccountsForModel([]string{"codex"}, model)); got != 1 {
 		t.Fatalf("AccountsForModel = %d accounts, want 1", got)
+	}
+}
+
+// TestKeyReserveDecisionsRefusalCountsDecisionsAccountsOnly: the decisions
+// selector reports 404 model_not_found when no eligible account serves the
+// model on /v1/decisions. A blocked account that doesn't serve it there must
+// not turn that 404 into a reserve refusal (review r1, F6).
+func TestKeyReserveDecisionsRefusalCountsDecisionsAccountsOnly(t *testing.T) {
+	const model = "keyreserve-decisions-model"
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	manager.RegisterExecutor(idExecutor{})
+	registerAccount(t, manager, "keyreserve-no-decisions", weeklyQuota(5, time.Now().Add(30*time.Hour)), model)
+
+	gate := gateFor(t, manager, "guest", 20, model)
+	ctx := coreauth.WithAccountGate(context.Background(), gate)
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIDecisions, Metadata: map[string]any{}}
+	_, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, opts)
+	if err == nil {
+		t.Fatal("no account serves the model on /v1/decisions; want an error")
+	}
+	if refusal := gate.Refusal(err, []string{"codex"}, model); refusal != nil {
+		t.Fatalf("Refusal(%v) = %d %s; the model has no decisions account, so CPA's own error must stand", err, refusal.StatusCode, refusal.Body)
 	}
 }

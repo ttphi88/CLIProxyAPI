@@ -139,6 +139,9 @@ func parseInt(raw string) (int64, bool) {
 	return v, err == nil
 }
 
+// clampPercent keeps v within 0..100 and rounds it to six decimals, so a
+// reading computed from a fraction (Claude's 0.70 utilization) compares
+// exactly with the integer reserve instead of landing a hair above it.
 func clampPercent(v float64) float64 {
-	return math.Max(0, math.Min(100, v))
+	return math.Max(0, math.Min(100, math.Round(v*1e6)/1e6))
 }

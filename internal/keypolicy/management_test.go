@@ -42,6 +42,12 @@ func (f *fakeKeys) ChangeAPIKeys(_ context.Context, change func([]string) ([]str
 	return slices.Clone(next), nil
 }
 
+func (f *fakeKeys) WithAPIKeys(fn func([]string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(slices.Clone(f.keys))
+}
+
 type mgmtHarness struct {
 	t      *testing.T
 	engine *gin.Engine
@@ -209,5 +215,192 @@ func TestManagementRepairsABrokenStore(t *testing.T) {
 	}
 	if code, _ := h.do(http.MethodPut, "/key-policies", `{"schema":1,"keys":{}}`); code != http.StatusConflict {
 		t.Fatalf("replace while healthy = %d, want 409", code)
+	}
+}
+
+// trimsTo reports whether some entry of keys authenticates as key: the access
+// provider trims entries and drops duplicates before it compares.
+func trimsTo(keys []string, key string) bool {
+	return slices.ContainsFunc(keys, func(k string) bool { return strings.TrimSpace(k) == key })
+}
+
+// TestManagementKeyChangesMatchKeysAsTheyAuthenticate: with "guest-1" listed
+// twice, or once with a trailing space, rotate and delete must not leave
+// guest-1 able to authenticate without its policy (review r1, F2).
+func TestManagementKeyChangesMatchKeysAsTheyAuthenticate(t *testing.T) {
+	hash := string(HashKey("guest-1"))
+	for _, list := range [][]string{{ownerKey, "guest-1", "guest-1"}, {ownerKey, "guest-1", "guest-1 "}} {
+		for _, action := range []string{"rotate", "delete"} {
+			t.Run(action+" "+strings.Join(list, "|"), func(t *testing.T) {
+				h := newMgmtHarness(t, emptyDocument, list...)
+				if code, out := h.do(http.MethodPut, "/key-policies/"+hash, `{"expected_revision":0,"policy":`+guestPolicyJSON+`}`); code != http.StatusOK {
+					t.Fatalf("policy for the listed key = %d %v", code, out)
+				}
+				var code int
+				var out map[string]any
+				if action == "rotate" {
+					code, out = h.do(http.MethodPost, "/key-policies/keys/"+hash+"/rotate", `{"new_key":"guest-2"}`)
+				} else {
+					code, out = h.do(http.MethodDelete, "/key-policies/keys/"+hash, "")
+				}
+				keys := h.keys.APIKeys()
+				_, hasPolicy, _ := h.store.Lookup(HashKey("guest-1"))
+				if trimsTo(keys, "guest-1") && !hasPolicy {
+					t.Fatalf("%s -> %d %v keys=%q: guest-1 still authenticates and has no policy", action, code, out, keys)
+				}
+				if code == http.StatusOK && trimsTo(keys, "guest-1") {
+					t.Fatalf("%s answered 200 but guest-1 still authenticates: keys=%q", action, keys)
+				}
+				if action == "rotate" && code == http.StatusOK {
+					if p, ok, _ := h.store.Lookup(HashKey("guest-2")); !ok || p.Models.Mode != ModelsAllowlist {
+						t.Fatalf("the new key did not get the policy: %+v %v", p, ok)
+					}
+				}
+			})
+		}
+	}
+	h := newMgmtHarness(t, emptyDocument, ownerKey, " guest-1")
+	if code, _ := h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-1"}`); code != http.StatusConflict {
+		t.Fatalf("creating a key listed as %q = %d, want 409", " guest-1", code)
+	}
+	if code, _ := h.do(http.MethodPut, "/key-policies/"+hash, `{"expected_revision":0,"policy":`+guestPolicyJSON+`}`); code != http.StatusOK {
+		t.Fatalf("policy for a key listed with a space = %d, want 200 (it authenticates)", code)
+	}
+}
+
+// hookKeys is a KeyList that runs a hook after it releases its lock, as the
+// management handler does before it reloads the config.
+type hookKeys struct {
+	mu          sync.Mutex
+	keys        []string
+	afterUnlock func()
+	afterRead   func()
+}
+
+func (f *hookKeys) APIKeys() []string {
+	f.mu.Lock()
+	keys := slices.Clone(f.keys)
+	f.mu.Unlock()
+	f.runAfterRead()
+	return keys
+}
+
+func (f *hookKeys) WithAPIKeys(fn func([]string)) {
+	f.mu.Lock()
+	fn(slices.Clone(f.keys))
+	f.mu.Unlock()
+	f.runAfterRead()
+}
+
+func (f *hookKeys) runAfterRead() {
+	f.mu.Lock()
+	hook := f.afterRead
+	f.afterRead = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+func (f *hookKeys) ChangeAPIKeys(_ context.Context, change func([]string) ([]string, error)) ([]string, error) {
+	f.mu.Lock()
+	next, err := change(slices.Clone(f.keys))
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	f.keys = next
+	hook := f.afterUnlock
+	f.afterUnlock = nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return slices.Clone(next), nil
+}
+
+func newHookHarness(t *testing.T, keys ...string) (*mgmtHarness, *hookKeys) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	hk := &hookKeys{keys: keys}
+	h := &mgmtHarness{t: t, engine: gin.New(), store: OpenStore(writePolicyFile(t, emptyDocument))}
+	api := &ManagementAPI{Store: h.store, Keys: hk}
+	api.RegisterRoutes(h.engine.Group("/v0/management"))
+	return h, hk
+}
+
+// TestManagementCleanupKeepsTheEntryOfAKeyCreatedMeanwhile: a create of the
+// same key that lands between a delete or rotate saving the key list and its
+// policy cleanup must keep its policy (review r1, F3).
+func TestManagementCleanupKeepsTheEntryOfAKeyCreatedMeanwhile(t *testing.T) {
+	for _, action := range []string{"delete", "rotate"} {
+		t.Run(action, func(t *testing.T) {
+			h, hk := newHookHarness(t, ownerKey)
+			if code, out := h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-1","policy":`+guestPolicyJSON+`}`); code != http.StatusOK {
+				t.Fatalf("create = %d %v", code, out)
+			}
+			var recreate int
+			hk.afterUnlock = func() {
+				recreate, _ = h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-1","policy":`+guestPolicyJSON+`}`)
+			}
+			var code int
+			if action == "delete" {
+				code, _ = h.do(http.MethodDelete, "/key-policies/keys/"+string(HashKey("guest-1")), "")
+			} else {
+				code, _ = h.do(http.MethodPost, "/key-policies/keys/"+string(HashKey("guest-1"))+"/rotate", `{"new_key":"guest-2"}`)
+			}
+			keys := hk.APIKeys()
+			_, hasPolicy, _ := h.store.Lookup(HashKey("guest-1"))
+			if recreate != http.StatusOK || code != http.StatusOK {
+				t.Fatalf("%s = %d, re-create = %d; want both 200", action, code, recreate)
+			}
+			if trimsTo(keys, "guest-1") && !hasPolicy {
+				t.Fatalf("keys=%q: the re-created guest-1 is active without its policy", keys)
+			}
+		})
+	}
+}
+
+// TestManagementPolicyEditDuringRotationIsNotLost: a PUT that checked the key
+// before a rotation copied its policy must not answer 200 for an edit that
+// the rotation then drops (review r1, F8).
+func TestManagementPolicyEditDuringRotationIsNotLost(t *testing.T) {
+	h, hk := newHookHarness(t, ownerKey)
+	if code, out := h.do(http.MethodPost, "/key-policies/keys", `{"key":"old-1","policy":{"models":{"mode":"all"}}}`); code != http.StatusOK {
+		t.Fatalf("create = %d %v", code, out)
+	}
+	copied, release, rotated := make(chan struct{}), make(chan struct{}), make(chan int, 1)
+	hk.afterRead = func() {
+		// The PUT has read the key list: a rotation copies the old policy now.
+		hk.afterUnlock = func() {
+			close(copied)
+			<-release
+		}
+		go func() {
+			code, _ := h.do(http.MethodPost, "/key-policies/keys/"+string(HashKey("old-1"))+"/rotate", `{"new_key":"new-1"}`)
+			rotated <- code
+		}()
+		<-copied
+	}
+	put, out := h.do(http.MethodPut, "/key-policies/"+string(HashKey("old-1")), `{"expected_revision":1,"policy":{"models":{"mode":"allowlist","allow":["gpt-6-luna"]}}}`)
+	close(release)
+	if code := <-rotated; code != http.StatusOK {
+		t.Fatalf("rotate = %d", code)
+	}
+	p, ok, _ := h.store.Lookup(HashKey("new-1"))
+	if put == http.StatusOK && (!ok || p.Models.Mode != ModelsAllowlist) {
+		t.Fatalf("PUT answered 200 %v, but the live key new-1 has %+v (found %v): the edit was lost", out, p.Models, ok)
+	}
+}
+
+// TestManagementRefusesTrailingContentInBodies (review r1, F14).
+func TestManagementRefusesTrailingContentInBodies(t *testing.T) {
+	h := newMgmtHarness(t, emptyDocument, ownerKey)
+	body := `{"expected_revision":0,"policy":` + guestPolicyJSON + `}` + "\ntruncated data"
+	if code, _ := h.do(http.MethodPut, "/key-policies/"+string(HashKey(ownerKey)), body); code != http.StatusBadRequest {
+		t.Fatalf("PUT with trailing content = %d, want 400", code)
+	}
+	if _, ok, _ := h.store.Lookup(HashKey(ownerKey)); ok {
+		t.Fatal("the policy from a body with trailing content was stored")
 	}
 }

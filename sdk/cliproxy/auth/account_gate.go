@@ -59,3 +59,9 @@ func (m *Manager) AccountsForModel(providers []string, model string) []*Auth {
 	}
 	return out
 }
+
+// ServesDecisions reports whether the account serves model on /v1/decisions,
+// the check the decisions selector makes before it reports model_not_found.
+func (a *Auth) ServesDecisions(model string) bool {
+	return a != nil && a.allowsModelProtocol(model, true)
+}

@@ -19,6 +19,14 @@ func (h *Handler) APIKeys() []string {
 	return slices.Clone(h.cfg.APIKeys)
 }
 
+// WithAPIKeys runs fn with the current client keys under h.mu, the lock every
+// key-list change holds, so a policy write in fn can't interleave with one.
+func (h *Handler) WithAPIKeys(fn func(keys []string)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	fn(slices.Clone(h.cfg.APIKeys))
+}
+
 // ChangeAPIKeys runs change under h.mu, saves the returned list in the v0
 // layout and applies the reload before it returns, so the caller can report
 // the new key list as active. On an error nothing is saved.

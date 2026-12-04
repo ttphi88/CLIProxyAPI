@@ -336,6 +336,8 @@ EOF
     kp_expect y1 "$KP_GUEST" kp-model-y 403 model_not_allowed
   after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
   expect "the mock upstream received no request for it (count $before before, $after after)" test "$before" = "$after"
+  expect "a body naming the model twice gets 400 duplicate_model_field on /v1/responses and /backend-api/codex/responses, and reaches no account" \
+    kp_duplicate_model
 
   # 2. Model lists show only allowed models.
   kp_get models-guest "$KP_GUEST" /v1/models >/dev/null
@@ -381,6 +383,10 @@ EOF
   expect "the management API still answers and reports the store broken" \
     kp_mgmt_grep GET /key-policies '"status":"broken"'
   expect "PUT /v0/management/key-policies repairs it" kp_repair
+
+  # 8. With every client key deleted, CPA authenticates nobody; with key
+  # policies on, a request without a key is refused instead of let through.
+  expect "after management deletes every client key, a request without a key gets 401 no_client_keys" kp_no_keys_left
 }
 
 # kp_start starts the key-policy proxy and waits until it answers /healthz.
@@ -439,6 +445,33 @@ kp_route_refused() {
   got=$(kp_post images "$KP_GUEST" /v1/images/generations '{"model":"kp-model-x","prompt":"x"}')
   echo "kp_route_refused: status $got, body $(cat "$OUT/kp-images.out")"
   test "$got" = 403 && grep -q '"code":"route_not_allowed"' "$OUT/kp-images.out"
+}
+
+# kp_duplicate_model: the model check reads the first "model" key, an upstream
+# parser may read the last; such a body is refused before any account.
+kp_duplicate_model() {
+  local before after got path
+  before=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  for path in /v1/responses /backend-api/codex/responses; do
+    got=$(kp_post dup "$KP_GUEST" "$path" '{"model":"kp-model-x","input":"x","stream":false,"model":"kp-model-y"}')
+    echo "kp_duplicate_model $path: status $got, body $(head -c 300 "$OUT/kp-dup.out")"
+    test "$got" = 400 && grep -q '"code":"duplicate_model_field"' "$OUT/kp-dup.out" || return 1
+  done
+  after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  echo "kp_duplicate_model: mock request count $before before, $after after"
+  test "$before" = "$after"
+}
+
+kp_no_keys_left() {
+  local key code got
+  for key in "$KP_GUEST" "$KP_RESERVE" "$KP_OWNER"; do
+    code=$(kp_mgmt DELETE "/key-policies/keys/$(sha256_hex "$key")")
+    echo "delete: $code $(cat "$OUT/kp-mgmt.out")"
+    [[ $code == 200 ]] || return 1
+  done
+  got=$(curl -sS -o "$OUT/kp-nokeys.out" -w '%{http_code}' "http://127.0.0.1:$KP_PORT/v1/models")
+  echo "kp_no_keys_left: status $got, body $(cat "$OUT/kp-nokeys.out")"
+  test "$got" = 401 && grep -q '"code":"no_client_keys"' "$OUT/kp-nokeys.out"
 }
 
 kp_broken() {

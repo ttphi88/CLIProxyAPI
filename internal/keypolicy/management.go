@@ -27,6 +27,10 @@ type KeyList interface {
 	// list and applies it before returning. An error from change aborts
 	// without saving.
 	ChangeAPIKeys(ctx context.Context, change func(keys []string) ([]string, error)) ([]string, error)
+	// WithAPIKeys runs fn with the current keys under the same lock, so a
+	// policy write that depends on whether a hash is a key can't interleave
+	// with a key change.
+	WithAPIKeys(fn func(keys []string))
 }
 
 // CreateKeyRequest is the body of POST /key-policies/keys. A nil Policy leaves
@@ -147,11 +151,24 @@ func (a *ManagementAPI) putPolicy(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "invalid_policy", err.Error())
 		return
 	}
-	if !id.IsDefault && !a.isCurrentKey(id.Hash) {
-		writeError(c, http.StatusNotFound, "key_not_found", errKeyNotFound.Error())
+	var entry Entry
+	var err error
+	if id.IsDefault {
+		entry, err = a.Store.Put(id, *body.Policy, *body.ExpectedRevision)
+	} else {
+		// The key check and the write share the key-list lock, so a rotation
+		// can't copy the old policy in between and drop this edit.
+		err = errKeyNotFound
+		a.Keys.WithAPIKeys(func(keys []string) {
+			if activeHashes(keys)[id.Hash] {
+				entry, err = a.Store.Put(id, *body.Policy, *body.ExpectedRevision)
+			}
+		})
+	}
+	if errors.Is(err, errKeyNotFound) {
+		writeError(c, http.StatusNotFound, "key_not_found", err.Error())
 		return
 	}
-	entry, err := a.Store.Put(id, *body.Policy, *body.ExpectedRevision)
 	if err != nil {
 		a.writeStoreErrorFor(c, id, err)
 		return
@@ -220,7 +237,7 @@ func (a *ManagementAPI) createKey(c *gin.Context) {
 	hash := HashKey(key)
 	var entry *Entry
 	keys, err := a.Keys.ChangeAPIKeys(c.Request.Context(), func(keys []string) ([]string, error) {
-		if slices.Contains(keys, key) {
+		if listsKey(keys, key) {
 			return nil, errKeyExists
 		}
 		// The policy is written before the key list, so the key is never
@@ -258,11 +275,10 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 	var entry *Entry
 	var oldEntry *Entry
 	keys, err := a.Keys.ChangeAPIKeys(c.Request.Context(), func(keys []string) ([]string, error) {
-		index := slices.IndexFunc(keys, func(k string) bool { return HashKey(k) == oldHash })
-		if index < 0 {
+		if !activeHashes(keys)[oldHash] {
 			return nil, errKeyNotFound
 		}
-		if slices.Contains(keys, newKey) {
+		if listsKey(keys, newKey) {
 			return nil, errKeyExists
 		}
 		doc, errDoc := a.Store.Document()
@@ -281,8 +297,16 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 		} else if errDel := a.deleteForHash(newHash); errDel != nil {
 			return nil, errDel
 		}
-		next := slices.Clone(keys)
-		next[index] = newKey
+		// Every entry that authenticates as the old key goes: the first is
+		// replaced by the new key, duplicates are dropped.
+		next := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if keyHashOf(k) != oldHash {
+				next = append(next, k)
+			} else if !slices.Contains(next, newKey) {
+				next = append(next, newKey)
+			}
+		}
 		return next, nil
 	})
 	if err != nil {
@@ -307,11 +331,11 @@ func (a *ManagementAPI) deleteKey(c *gin.Context) {
 		return
 	}
 	keys, err := a.Keys.ChangeAPIKeys(c.Request.Context(), func(keys []string) ([]string, error) {
-		index := slices.IndexFunc(keys, func(k string) bool { return HashKey(k) == hash })
-		if index < 0 {
+		if !activeHashes(keys)[hash] {
 			return nil, errKeyNotFound
 		}
-		return slices.Delete(slices.Clone(keys), index, index+1), nil
+		// Every entry that authenticates as the key goes, duplicates too.
+		return slices.DeleteFunc(slices.Clone(keys), func(k string) bool { return keyHashOf(k) == hash }), nil
 	})
 	if err != nil {
 		a.writeKeyChangeError(c, err)
@@ -364,10 +388,18 @@ func (a *ManagementAPI) deleteForHash(hash KeyHash) error {
 	return ErrRevisionMismatch
 }
 
-// removeOrphan deletes the policy of a hash that is no longer a key. A failure
-// leaves an inert entry, which is logged and returned as a warning.
+// removeOrphan deletes the policy of a hash that is no longer a key. It runs
+// under the key-list lock and keeps the entry when the hash became a key again
+// meanwhile (a create of the same key). A failure leaves an inert entry, which
+// is logged and returned as a warning.
 func (a *ManagementAPI) removeOrphan(hash KeyHash) string {
-	if err := a.deleteForHash(hash); err != nil {
+	var err error
+	a.Keys.WithAPIKeys(func(keys []string) {
+		if !activeHashes(keys)[hash] {
+			err = a.deleteForHash(hash)
+		}
+	})
+	if err != nil {
 		log.WithField("key_hash", hash).WithError(err).Error("key policy: key changed but its old policy entry was kept")
 		return fmt.Sprintf("the key change was saved, but the policy entry for %s was kept: %v", hash, err)
 	}
@@ -383,10 +415,6 @@ func (a *ManagementAPI) modelIDs() []string {
 		return []string{}
 	}
 	return ids
-}
-
-func (a *ManagementAPI) isCurrentKey(hash KeyHash) bool {
-	return activeHashes(a.Keys.APIKeys())[hash]
 }
 
 func (a *ManagementAPI) policyID(c *gin.Context, raw string) (PolicyID, bool) {
@@ -463,6 +491,10 @@ func decodeStrict[T any](c *gin.Context) (T, bool) {
 		writeError(c, http.StatusBadRequest, "invalid_body", err.Error())
 		return out, false
 	}
+	if err := requireEnd(decoder); err != nil {
+		writeError(c, http.StatusBadRequest, "invalid_body", err.Error())
+		return out, false
+	}
 	return out, true
 }
 
@@ -478,12 +510,30 @@ func validKey(key string) bool {
 	return true
 }
 
+// keyHashOf hashes a key-list entry the way the access provider compares it:
+// trimmed. A blank entry authenticates nothing and has no hash.
+func keyHashOf(entry string) KeyHash {
+	key := strings.TrimSpace(entry)
+	if key == "" {
+		return ""
+	}
+	return HashKey(key)
+}
+
+// activeHashes returns the hashes of the keys that authenticate.
 func activeHashes(keys []string) map[KeyHash]bool {
 	out := make(map[KeyHash]bool, len(keys))
-	for _, key := range keys {
-		out[HashKey(key)] = true
+	for _, entry := range keys {
+		if hash := keyHashOf(entry); hash != "" {
+			out[hash] = true
+		}
 	}
 	return out
+}
+
+// listsKey reports whether some entry authenticates as key.
+func listsKey(keys []string, key string) bool {
+	return activeHashes(keys)[HashKey(key)]
 }
 
 func writeError(c *gin.Context, status int, code, message string) {

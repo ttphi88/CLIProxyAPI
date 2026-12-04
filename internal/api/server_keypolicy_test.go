@@ -331,3 +331,77 @@ func TestKeyPolicyHidesGeminiModelDetails(t *testing.T) {
 		t.Fatalf("guest Gemini list = %s, want only the allowed model", rec.Body.String())
 	}
 }
+
+// reloadKeys applies a config whose client keys are keys, as a config reload does.
+func reloadKeys(s *Server, keys ...string) {
+	s.cfgMu.RLock()
+	next := s.cfg.CloneForRuntime()
+	s.cfgMu.RUnlock()
+	next.APIKeys = keys
+	s.UpdateClients(next)
+}
+
+// TestKeyPolicyRefusesRequestsWhenNoClientKeyIsLeft: with an empty key list
+// CPA authenticates nobody and, upstream, lets every request through; with
+// key policies on that must fail closed (review r1, F4).
+func TestKeyPolicyRefusesRequestsWhenNoClientKeyIsLeft(t *testing.T) {
+	s, _ := newKeyPolicyServer(t, `{"schema":1,"keys":{}}`)
+	if rec := serve(s, http.MethodGet, "/v1/models", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no credentials with keys configured = %d, want 401", rec.Code)
+	}
+	reloadKeys(s)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/models"},
+		{http.MethodPost, "/v1/chat/completions"},
+		{http.MethodPost, "/v1/responses"},
+		{http.MethodPost, "/v1/images/generations"},
+		{http.MethodGet, "/v1beta/models"},
+	} {
+		if rec := serve(s, route.method, route.path, "", `{"model":"gpt-kp-visible"}`); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s with no client key left = %d %s, want 401", route.method, route.path, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := manage(s, http.MethodGet, "/v0/management/key-policies", ""); rec.Code != http.StatusOK {
+		t.Fatalf("management with no client key left = %d, want 200", rec.Code)
+	}
+	reloadKeys(s, kpOwnerKey)
+	if rec := serve(s, http.MethodGet, "/v1/models", kpOwnerKey, ""); rec.Code != http.StatusOK {
+		t.Fatalf("after a key is added back = %d, want 200", rec.Code)
+	}
+
+	// Without CPA_KEY_POLICY_FILE upstream behaviour stays: no keys, no auth.
+	t.Setenv(keypolicy.EnvFile, "")
+	off := newTestServerWithConfig(t, &proxyconfig.Config{})
+	if rec := serve(off, http.MethodGet, "/v1/models", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("no keys and no key policies = %d, want 200 as upstream", rec.Code)
+	}
+}
+
+// TestKeyPolicyRealtimeSecretNeedsALiveIssuer: a client secret minted before
+// its key got a policy must not work again once rotation or deletion removed
+// the key and its policy (review r1, F11).
+func TestKeyPolicyRealtimeSecretNeedsALiveIssuer(t *testing.T) {
+	s, _ := newKeyPolicyServer(t, `{"schema":1,"keys":{}}`)
+	rec := serve(s, http.MethodPost, "/v1/realtime/client_secrets", kpOwnerKey, `{"session":{"type":"realtime","model":"gpt-realtime"}}`)
+	var created struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.Value == "" {
+		t.Fatalf("client secret = %d %s", rec.Code, rec.Body.String())
+	}
+	entry, err := s.keyPolicyStore.Put(keypolicy.PolicyID{Hash: keypolicy.HashKey(kpOwnerKey)}, keypolicy.Policy{Models: keypolicy.ModelRule{Mode: keypolicy.ModelsAll}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := serve(s, http.MethodPost, "/v1/realtime/calls", created.Value, "{}"); rec.Code != http.StatusForbidden {
+		t.Fatalf("secret of a key with a policy = %d, want 403", rec.Code)
+	}
+	// The key is rotated away: it leaves the key list and its policy is dropped.
+	reloadKeys(s, kpGuestKey, "kp-rotated-owner")
+	if err := s.keyPolicyStore.Delete(keypolicy.PolicyID{Hash: keypolicy.HashKey(kpOwnerKey)}, entry.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if rec := serve(s, http.MethodPost, "/v1/realtime/calls", created.Value, "{}"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("secret whose issuer is no longer a key = %d %s, want 401", rec.Code, rec.Body.String())
+	}
+}
