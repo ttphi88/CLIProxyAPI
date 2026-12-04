@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -403,4 +404,68 @@ func TestManagementRefusesTrailingContentInBodies(t *testing.T) {
 	if _, ok, _ := h.store.Lookup(HashKey(ownerKey)); ok {
 		t.Fatal("the policy from a body with trailing content was stored")
 	}
+}
+
+// TestManagementRecreatedKeyNeverReusesARevision: a key deleted and created
+// again, or rotated back onto an earlier hash, gets a revision no earlier
+// entry had, so an editor still holding an old revision gets 409 (review r1,
+// F7).
+func TestManagementRecreatedKeyNeverReusesARevision(t *testing.T) {
+	h := newMgmtHarness(t, emptyDocument, ownerKey)
+	guest := string(HashKey("guest-1"))
+	revisionOf := func(out map[string]any) float64 {
+		entry, _ := out["entry"].(map[string]any)
+		if entry == nil {
+			entry = out
+		}
+		rev, _ := entry["revision"].(float64)
+		return rev
+	}
+	seen := map[float64]bool{}
+	record := func(what string, rev float64) {
+		t.Helper()
+		if rev == 0 || seen[rev] {
+			t.Fatalf("%s got revision %v, seen before: %v", what, rev, seen)
+		}
+		seen[rev] = true
+	}
+
+	code, out := h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-1","policy":`+guestPolicyJSON+`}`)
+	if code != http.StatusOK {
+		t.Fatalf("create = %d %v", code, out)
+	}
+	record("create", revisionOf(out))
+	code, out = h.do(http.MethodPut, "/key-policies/"+guest, `{"expected_revision":1,"policy":{"models":{"mode":"all"}}}`)
+	if code != http.StatusOK {
+		t.Fatalf("edit = %d %v", code, out)
+	}
+	record("edit", revisionOf(out))
+	if code, out := h.do(http.MethodDelete, "/key-policies/keys/"+guest, ""); code != http.StatusOK {
+		t.Fatalf("delete key = %d %v", code, out)
+	}
+	code, out = h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-1","policy":`+guestPolicyJSON+`}`)
+	if code != http.StatusOK {
+		t.Fatalf("re-create = %d %v", code, out)
+	}
+	record("re-create", revisionOf(out))
+	for rev := range seen {
+		if rev == revisionOf(out) {
+			continue
+		}
+		body := `{"expected_revision":` + strconv.FormatFloat(rev, 'f', 0, 64) + `,"policy":{"models":{"mode":"all"}}}`
+		if code, _ := h.do(http.MethodPut, "/key-policies/"+guest, body); code != http.StatusConflict {
+			t.Fatalf("stale save with revision %v after delete and re-create = %d, want 409", rev, code)
+		}
+	}
+	// Rotating away and back lands on the earlier hash with a new revision.
+	code, out = h.do(http.MethodPost, "/key-policies/keys/"+guest+"/rotate", `{"new_key":"guest-2"}`)
+	if code != http.StatusOK {
+		t.Fatalf("rotate = %d %v", code, out)
+	}
+	record("rotate", revisionOf(out))
+	code, out = h.do(http.MethodPost, "/key-policies/keys/"+string(HashKey("guest-2"))+"/rotate", `{"new_key":"guest-1"}`)
+	if code != http.StatusOK {
+		t.Fatalf("rotate back = %d %v", code, out)
+	}
+	record("rotate back", revisionOf(out))
 }
