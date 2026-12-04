@@ -114,6 +114,9 @@ func (h *GeminiAPIHandler) GeminiGetHandler(c *gin.Context) {
 			break
 		}
 	}
+	if !h.KeyPolicyAllowsModel(c, action) { // fork: hide a model the client key may not call
+		targetModel = nil
+	}
 
 	if targetModel != nil {
 		// Ensure the name has 'models/' prefix in the output if it's a Gemini model
