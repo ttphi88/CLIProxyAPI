@@ -15,6 +15,7 @@ import (
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -281,25 +282,21 @@ func judge(policy Policy, auth *coreauth.Auth, now time.Time) (usableAt time.Tim
 }
 
 // Refusal turns CPA's "no account available" error into 429
-// key_reserve_exhausted when the gate blocked an account that serves the
-// model. It returns nil when CPA's own error should stand.
-func (g *Gate) Refusal(err error, providers []string, model string) *interfaces.ErrorMessage {
-	if g == nil || err == nil || g.accounts == nil {
+// key_reserve_exhausted when the gate blocked an account that could have
+// served the request. format is the request's source format, the value the
+// selector reads from the execution options: a decisions request counts only
+// accounts that serve the model on /v1/decisions, so it never waits for an
+// account that couldn't serve it. It returns nil when CPA's own error should
+// stand.
+func (g *Gate) Refusal(err error, format sdktranslator.Format, providers []string, model string) *interfaces.ErrorMessage {
+	if g == nil || err == nil || g.accounts == nil || !noAccountLeft(err) {
 		return nil
 	}
-	code := noAccountCode(err)
-	if code == "" {
-		return nil
-	}
-	// The decisions selector says model_not_found when no account that serves
-	// the model on /v1/decisions was eligible; only those accounts count, so
-	// a model no account serves there keeps its 404.
-	decisions := code == "model_not_found"
 	now := g.now()
 	var earliest time.Time
 	blockedCount := 0
 	for _, auth := range g.accounts(providers, model) {
-		if decisions && !auth.ServesDecisions(model) {
+		if format == sdktranslator.FormatOpenAIDecisions && !auth.ServesDecisions(model) {
 			continue
 		}
 		usableAt, reason := judge(g.policy, auth, now)
@@ -355,29 +352,29 @@ func (g *Gate) describeReserves() string {
 	return text
 }
 
-// noAccountCode returns the code of a selection error that means "no account
-// left" (auth_not_found, auth_unavailable, or the decisions selector's 404
-// model_not_found), and "" for anything else, including a model cooldown or
-// a scheduler plugin's own decision.
-func noAccountCode(err error) string {
+// noAccountLeft reports whether a selection error means "no account left":
+// auth_not_found, auth_unavailable, or the decisions selector's 404
+// model_not_found. A model cooldown or a scheduler plugin's own decision is
+// not one.
+func noAccountLeft(err error) bool {
 	if coreauth.IsExplicitSchedulerRejection(err) {
-		return ""
+		return false
 	}
 	var cooldown interface{ IsModelCooldown() bool }
 	if errors.As(err, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
-		return ""
+		return false
 	}
 	var authErr *coreauth.Error
 	if !errors.As(err, &authErr) || authErr == nil {
-		return ""
+		return false
 	}
-	switch code := strings.TrimSpace(authErr.Code); {
-	case code == "auth_not_found", code == "auth_unavailable":
-		return code
-	case code == "model_not_found" && authErr.HTTPStatus == http.StatusNotFound:
-		return code
+	switch code := strings.TrimSpace(authErr.Code); code {
+	case "auth_not_found", "auth_unavailable":
+		return true
+	case "model_not_found":
+		return authErr.HTTPStatus == http.StatusNotFound
 	}
-	return ""
+	return false
 }
 
 func errorRetryAfter(err error) time.Duration {
