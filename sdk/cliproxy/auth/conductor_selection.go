@@ -113,6 +113,7 @@ type authSelectionEligibility struct {
 	requiredKind     string
 	credentialPolicy string
 	disallowFreeAuth bool
+	accountGate      AccountGate // fork: client-key policy
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -137,6 +138,7 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 		eligibility.requiredKind, _ = ctx.Value(requiredAuthKindContextKey{}).(string)
 		eligibility.credentialPolicy, _ = ctx.Value(credentialPolicyContextKey{}).(string)
 	}
+	eligibility.accountGate = accountGateFromContext(ctx) // fork: client-key policy
 	return eligibility
 }
 
@@ -151,6 +153,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 		return false
 	}
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
+		return false
+	}
+	if e.accountGate != nil && !e.accountGate.AllowAccount(auth) { // fork: client-key policy
 		return false
 	}
 	return auth.allowsModelProtocol(model, e.decisions)
