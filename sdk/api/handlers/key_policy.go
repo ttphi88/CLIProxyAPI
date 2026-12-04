@@ -13,10 +13,11 @@ import (
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
-// admitKeyPolicy checks the model the client sent against the key's policy,
-// before the model router, plugin executors and Home grants. For a key with a
-// reserve it attaches the account gate every pick path consults.
-func (h *BaseAPIHandler) admitKeyPolicy(ctx context.Context, requestedModel string) (context.Context, *keypolicy.Gate, *interfaces.ErrorMessage) {
+// admitKeyPolicy checks the model the client sent, and that the body names
+// it once, against the key's policy, before the model router, plugin
+// executors and Home grants. For a key with a reserve it attaches the account
+// gate every pick path consults.
+func (h *BaseAPIHandler) admitKeyPolicy(ctx context.Context, requestedModel string, rawJSON []byte) (context.Context, *keypolicy.Gate, *interfaces.ErrorMessage) {
 	if h == nil || h.KeyPolicy == nil {
 		return ctx, nil, nil
 	}
@@ -24,7 +25,7 @@ func (h *BaseAPIHandler) admitKeyPolicy(ctx context.Context, requestedModel stri
 	if h.AuthManager != nil {
 		accounts = h.AuthManager.AccountsForModel
 	}
-	gate, refusal := h.KeyPolicy.Admit(coreusage.APIKeyFromContext(ctx), requestedModel, accounts)
+	gate, refusal := h.KeyPolicy.Admit(coreusage.APIKeyFromContext(ctx), requestedModel, rawJSON, accounts)
 	if refusal != nil {
 		return ctx, nil, refusal
 	}

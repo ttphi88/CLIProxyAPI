@@ -53,7 +53,7 @@ func decodeRefusal(t *testing.T, msg *interfaces.ErrorMessage) refusalJSON {
 
 func TestNilEnforcerEnforcesNothing(t *testing.T) {
 	var e *Enforcer
-	if gate, refusal := e.Admit(guestKey, "anything", nil); gate != nil || refusal != nil {
+	if gate, refusal := e.Admit(guestKey, "anything", nil, nil); gate != nil || refusal != nil {
 		t.Fatal("nil enforcer refused a request")
 	}
 	if e.AdmitRoute(guestKey, "/v1/images/generations") != nil {
@@ -66,7 +66,7 @@ func TestNilEnforcerEnforcesNothing(t *testing.T) {
 
 func TestAdmitChecksTheRequestedModel(t *testing.T) {
 	e := newTestEnforcer(t, guestPolicy)
-	gate, refusal := e.Admit(guestKey, "claude-opus-5-5", nil)
+	gate, refusal := e.Admit(guestKey, "claude-opus-5-5", nil, nil)
 	if gate != nil || refusal == nil || refusal.StatusCode != http.StatusForbidden {
 		t.Fatalf("disallowed model: gate %v refusal %+v, want 403", gate, refusal)
 	}
@@ -74,17 +74,17 @@ func TestAdmitChecksTheRequestedModel(t *testing.T) {
 	if body.Error.Code != "model_not_allowed" || body.Error.Type != "permission_error" || body.Error.Retryable {
 		t.Fatalf("refusal body = %+v", body)
 	}
-	if gate, refusal := e.Admit(guestKey, "gpt-6-luna", nil); refusal != nil || gate == nil {
+	if gate, refusal := e.Admit(guestKey, "gpt-6-luna", nil, nil); refusal != nil || gate == nil {
 		t.Fatalf("allowed model with a reserve: gate %v refusal %+v, want a gate", gate, refusal)
 	}
-	if gate, refusal := e.Admit(ownerKey, "claude-opus-5-5", nil); gate != nil || refusal != nil {
+	if gate, refusal := e.Admit(ownerKey, "claude-opus-5-5", nil, nil); gate != nil || refusal != nil {
 		t.Fatal("a key without a policy was limited")
 	}
-	if gate, refusal := e.Admit("", "claude-opus-5-5", nil); gate != nil || refusal != nil {
+	if gate, refusal := e.Admit("", "claude-opus-5-5", nil, nil); gate != nil || refusal != nil {
 		t.Fatal("a request without a key was limited")
 	}
 	modelsOnly := newTestEnforcer(t, Policy{Models: ModelRule{Mode: ModelsAllowlist, Allow: []string{"gpt-6-luna"}}})
-	if gate, refusal := modelsOnly.Admit(guestKey, "gpt-6-luna", nil); gate != nil || refusal != nil {
+	if gate, refusal := modelsOnly.Admit(guestKey, "gpt-6-luna", nil, nil); gate != nil || refusal != nil {
 		t.Fatal("a policy without reserves needs no gate")
 	}
 }
@@ -109,7 +109,7 @@ func TestBrokenStoreRefusesEveryKey(t *testing.T) {
 	e := NewEnforcer(OpenStore(writePolicyFile(t, "")))
 	for _, refusal := range []*interfaces.ErrorMessage{
 		e.AdmitRoute(ownerKey, "/v1/chat/completions"),
-		func() *interfaces.ErrorMessage { _, r := e.Admit(ownerKey, "m", nil); return r }(),
+		func() *interfaces.ErrorMessage { _, r := e.Admit(ownerKey, "m", nil, nil); return r }(),
 	} {
 		if refusal == nil || refusal.StatusCode != http.StatusServiceUnavailable || decodeRefusal(t, refusal).Error.Code != "key_policy_unavailable" {
 			t.Fatalf("broken store: %+v, want 503 key_policy_unavailable", refusal)
@@ -247,5 +247,18 @@ func TestGateRefusal(t *testing.T) {
 	refusal = newGate(deny, c).Refusal(noAccount, nil, "m")
 	if refusal == nil || refusal.Headers.Get("Retry-After") != "" {
 		t.Fatalf("unknown-quota refusal = %+v, want 429 without Retry-After", refusal)
+	}
+}
+
+// TestFilterModelListKeepsAllowedClaudeEncodedIDs: Anthropic-format lists
+// carry non-Claude models as claude-fable-5-dd-<reversed id>, which
+// /v1/messages decodes before the model check (review r1, F13).
+func TestFilterModelListKeepsAllowedClaudeEncodedIDs(t *testing.T) {
+	e := newTestEnforcer(t, Policy{Models: ModelRule{Mode: ModelsAllowlist, Allow: []string{"kp-cheap"}}})
+	const cheap, expensive = "claude-fable-5-dd-paehc-pk", "claude-fable-5-dd-evisnepxe-pk"
+	body := `{"data":[{"id":"` + cheap + `","type":"model"},{"id":"` + expensive + `","type":"model"}],"has_more":false,"first_id":"` + cheap + `","last_id":"` + expensive + `"}`
+	want := `{"data":[{"id":"` + cheap + `","type":"model"}],"has_more":false,"first_id":"` + cheap + `","last_id":"` + cheap + `"}`
+	if got := string(e.FilterModelList(guestKey, []byte(body))); got != want {
+		t.Fatalf("guest list = %s, want %s", got, want)
 	}
 }

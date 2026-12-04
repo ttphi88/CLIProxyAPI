@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,6 +87,9 @@ func DecodeDocument(data []byte) (Document, error) {
 	if err := decoder.Decode(&doc); err != nil {
 		return Document{}, err
 	}
+	if err := requireEnd(decoder); err != nil {
+		return Document{}, err
+	}
 	if err := doc.validate(); err != nil {
 		return Document{}, err
 	}
@@ -93,6 +97,16 @@ func DecodeDocument(data []byte) (Document, error) {
 		doc.Keys = map[KeyHash]Entry{}
 	}
 	return doc, nil
+}
+
+// requireEnd refuses input that continues after the first JSON value, such as
+// a concatenated or partly overwritten file.
+func requireEnd(decoder *json.Decoder) error {
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected content after the JSON document")
+	}
+	return nil
 }
 
 func (d Document) validate() error {
