@@ -85,6 +85,7 @@ type ManagementAPI struct {
 var (
 	errKeyExists   = errors.New("the API key already exists")
 	errKeyNotFound = errors.New("no current API key has this hash")
+	errPolicyInUse = errors.New("this hash is a current API key; delete the key with DELETE /key-policies/keys/{hash} to remove its policy")
 )
 
 // RegisterRoutes adds the routes to the authenticated management group.
@@ -187,7 +188,25 @@ func (a *ManagementAPI) deletePolicy(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "invalid_query", "expected_revision is required")
 		return
 	}
-	if err := a.Store.Delete(id, expected); err != nil {
+	if id.IsDefault {
+		err = a.Store.Delete(id, expected)
+	} else {
+		// The key check and the delete share the key-list lock, so a key
+		// created or rotated onto this hash can't land in between and lose
+		// its policy.
+		a.Keys.WithAPIKeys(func(keys []string) {
+			if activeHashes(keys)[id.Hash] {
+				err = errPolicyInUse
+				return
+			}
+			err = a.Store.Delete(id, expected)
+		})
+	}
+	if errors.Is(err, errPolicyInUse) {
+		writeError(c, http.StatusConflict, "policy_in_use", err.Error())
+		return
+	}
+	if err != nil {
 		a.writeStoreErrorFor(c, id, err)
 		return
 	}
@@ -241,12 +260,17 @@ func (a *ManagementAPI) createKey(c *gin.Context) {
 			return nil, errKeyExists
 		}
 		// The policy is written before the key list, so the key is never
-		// active without it.
-		written, errPut := a.putForHash(hash, body.Policy)
-		if errPut != nil {
-			return nil, errPut
+		// active without it. Without a policy the key follows the default:
+		// an inert entry left under its hash is removed, as rotate does.
+		if body.Policy != nil {
+			written, errPut := a.putForHash(hash, *body.Policy)
+			if errPut != nil {
+				return nil, errPut
+			}
+			entry = written
+		} else if errDel := a.deleteForHash(hash); errDel != nil {
+			return nil, errDel
 		}
-		entry = written
 		return append(keys, key), nil
 	})
 	if err != nil {
@@ -289,7 +313,7 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 		// saved; an inert entry left under the new hash is replaced or removed.
 		if current, found := doc.Keys[oldHash]; found {
 			oldEntry = &current
-			written, errPut := a.putForHash(newHash, &current.Policy)
+			written, errPut := a.putForHash(newHash, current.Policy)
 			if errPut != nil {
 				return nil, errPut
 			}
@@ -349,20 +373,12 @@ func (a *ManagementAPI) deleteKey(c *gin.Context) {
 }
 
 // putForHash writes policy as the key's own entry, overwriting an inert one.
-// A nil policy writes nothing and returns the entry the hash already has.
-func (a *ManagementAPI) putForHash(hash KeyHash, policy *Policy) (*Entry, error) {
+func (a *ManagementAPI) putForHash(hash KeyHash, policy Policy) (*Entry, error) {
 	doc, err := a.Store.Document()
 	if err != nil {
 		return nil, err
 	}
-	current, found := doc.Keys[hash]
-	if policy == nil {
-		if !found {
-			return nil, nil
-		}
-		return &current, nil
-	}
-	written, err := a.Store.Put(PolicyID{Hash: hash}, *policy, current.Revision)
+	written, err := a.Store.Put(PolicyID{Hash: hash}, policy, doc.Keys[hash].Revision)
 	if err != nil {
 		return nil, err
 	}

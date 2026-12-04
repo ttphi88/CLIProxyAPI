@@ -188,10 +188,19 @@ func TestManagementPutAndDeletePolicy(t *testing.T) {
 		t.Fatalf("model_ids = %v", out["model_ids"])
 	}
 
-	if code, _ := h.do(http.MethodDelete, "/key-policies/"+ownerHash+"?expected_revision=0", ""); code != http.StatusConflict {
-		t.Fatalf("delete with a stale revision = %d, want 409", code)
+	// The owner is a client key, so its entry stays (C14); an inert entry goes.
+	if code, out := h.do(http.MethodDelete, "/key-policies/"+ownerHash+"?expected_revision=1", ""); code != http.StatusConflict || errorCode(out) != "policy_in_use" {
+		t.Fatalf("delete of a client key's policy = %d %v, want 409 policy_in_use", code, out)
 	}
-	if code, _ := h.do(http.MethodDelete, "/key-policies/"+ownerHash+"?expected_revision=1", ""); code != http.StatusOK {
+	inert := string(HashKey("not-a-key"))
+	written, err := h.store.Put(PolicyID{Hash: HashKey("not-a-key")}, guestPolicy, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out := h.do(http.MethodDelete, "/key-policies/"+inert+"?expected_revision=0", ""); code != http.StatusConflict || errorCode(out) == "policy_in_use" {
+		t.Fatalf("delete with a stale revision = %d %v, want 409 for the revision", code, out)
+	}
+	if code, _ := h.do(http.MethodDelete, "/key-policies/"+inert+"?expected_revision="+strconv.FormatUint(written.Revision, 10), ""); code != http.StatusOK {
 		t.Fatalf("delete = %d", code)
 	}
 	if code, _ := h.do(http.MethodGet, "/key-policies/"+ownerHash+"/accounts", ""); code != http.StatusOK {
@@ -468,4 +477,98 @@ func TestManagementRecreatedKeyNeverReusesARevision(t *testing.T) {
 		t.Fatalf("rotate back = %d %v", code, out)
 	}
 	record("rotate back", revisionOf(out))
+}
+
+// errorCode returns the code of a management error body, {"error":"<code>","message":"..."}.
+func errorCode(out map[string]any) string {
+	code, _ := out["error"].(string)
+	return code
+}
+
+// TestManagementRefusesToDeleteThePolicyOfAClientKey: DELETE
+// /key-policies/{hash} keeps the entry of a hash that is a client key, listed
+// as it authenticates (trimmed), and answers 409 policy_in_use. The default
+// and the entries of hashes that are not keys still go (C14).
+func TestManagementRefusesToDeleteThePolicyOfAClientKey(t *testing.T) {
+	h := newMgmtHarness(t, emptyDocument, ownerKey, " guest-1")
+	guest := HashKey("guest-1")
+	entry, err := h.store.Put(PolicyID{Hash: guest}, guestPolicy, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := h.do(http.MethodDelete, "/key-policies/"+string(guest)+"?expected_revision="+strconv.FormatUint(entry.Revision, 10), "")
+	if code != http.StatusConflict || errorCode(out) != "policy_in_use" {
+		t.Fatalf("delete of guest-1's policy = %d %v, want 409 policy_in_use", code, out)
+	}
+	if _, ok, _ := h.store.Lookup(guest); !ok {
+		t.Fatal("guest-1 lost its policy")
+	}
+	def, err := h.store.Put(PolicyID{IsDefault: true}, guestPolicy, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out := h.do(http.MethodDelete, "/key-policies/default?expected_revision="+strconv.FormatUint(def.Revision, 10), ""); code != http.StatusOK {
+		t.Fatalf("delete of the default = %d %v, want 200", code, out)
+	}
+	// Removing the key with its policy stays the job of the key route.
+	if code, out := h.do(http.MethodDelete, "/key-policies/keys/"+string(guest), ""); code != http.StatusOK || out["warning"] != nil {
+		t.Fatalf("delete key = %d %v", code, out)
+	}
+	if _, ok, _ := h.store.Lookup(guest); ok {
+		t.Fatal("deleting the key left its policy")
+	}
+}
+
+// TestManagementPolicyDeleteChecksTheKeyUnderTheKeyListLock: a key added
+// after the policy delete read the key list but before it deleted the entry
+// would be left without it; the check and the delete share the key-list lock
+// (C14).
+func TestManagementPolicyDeleteChecksTheKeyUnderTheKeyListLock(t *testing.T) {
+	h, hk := newHookHarness(t, ownerKey)
+	guest := HashKey("guest-1")
+	entry, err := h.store.Put(PolicyID{Hash: guest}, guestPolicy, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var addedWithEntry bool
+	hk.afterRead = func() {
+		// The key comes back through a route that doesn't touch policies.
+		if _, errAdd := hk.ChangeAPIKeys(context.Background(), func(keys []string) ([]string, error) { return append(keys, "guest-1"), nil }); errAdd != nil {
+			t.Error(errAdd)
+		}
+		_, addedWithEntry, _ = h.store.Lookup(guest)
+	}
+	code, out := h.do(http.MethodDelete, "/key-policies/"+string(guest)+"?expected_revision="+strconv.FormatUint(entry.Revision, 10), "")
+	if hk.afterRead != nil {
+		t.Fatal("the policy delete never read the key list")
+	}
+	if _, ok, _ := h.store.Lookup(guest); addedWithEntry && !ok {
+		t.Fatalf("delete = %d %v: guest-1 became a key while its entry existed, then lost it", code, out)
+	}
+}
+
+// TestManagementCreateKeyWithoutPolicyClearsAnInertEntry: a key created
+// without a policy follows the default, even when an inert entry was left
+// under its hash; a create with a policy writes it over that entry (C15).
+func TestManagementCreateKeyWithoutPolicyClearsAnInertEntry(t *testing.T) {
+	h := newMgmtHarness(t, emptyDocument, ownerKey)
+	for _, key := range []string{"guest-1", "guest-2"} {
+		if _, err := h.store.Put(PolicyID{Hash: HashKey(key)}, guestPolicy, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out := h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-1"}`)
+	if code != http.StatusOK || out["entry"] != nil {
+		t.Fatalf("create without a policy = %d %v, want 200 with a null entry", code, out)
+	}
+	if p, ok, _ := h.store.Lookup(HashKey("guest-1")); ok {
+		t.Fatalf("guest-1 got the inert entry's policy %+v; it must follow the default (none here)", p)
+	}
+	code, out = h.do(http.MethodPost, "/key-policies/keys", `{"key":"guest-2","policy":{"models":{"mode":"all"}}}`)
+	if code != http.StatusOK || out["entry"] == nil {
+		t.Fatalf("create with a policy = %d %v", code, out)
+	}
+	if p, ok, _ := h.store.Lookup(HashKey("guest-2")); !ok || p.Models.Mode != ModelsAll || len(p.Reserves) != 0 {
+		t.Fatalf("guest-2 = %+v %v, want the policy sent with the create", p, ok)
+	}
 }
