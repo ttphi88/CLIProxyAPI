@@ -13,6 +13,7 @@ The feature is off unless `CPA_KEY_POLICY_FILE` names the policy file. Keys with
 ```json
 {
   "schema": 1,
+  "last_revision": 5,
   "default": null,
   "keys": {
     "<sha256 hex of the key>": {
@@ -31,7 +32,8 @@ The feature is off unless `CPA_KEY_POLICY_FILE` names the policy file. Keys with
 - A missing or corrupt file fails closed: every authenticated request gets 503 `key_policy_unavailable`, the operator's keys too, while the management API keeps answering. `PUT /v0/management/key-policies` with a whole document repairs it.
 - Saves write a temp file, fsync it, keep the previous bytes in `<file>.prev`, rename it over the file and fsync the folder.
 - Model patterns use `path.Match`: `*` never crosses `/`, so a prefixed route such as `session-phi/claude-opus-5-5` must be listed itself. A pattern that matches `auto` (which resolves to a model only after the check) or any name (a lone `*`, `**`, `[a-z]*`) is refused; use `mode: all`. An allowlist never allows `auto`. The check uses the name the client sent, without a thinking suffix such as `(high)`.
-- Adding or renaming a stored field needs a `SchemaVersion` bump (`TestSchemaFieldsPinned`).
+- Revisions come from the document's `last_revision` counter, shared by every entry including `default`. It only grows, so an entry deleted and created again never gets a revision an editor may still hold, and that editor's save gets 409. `expected_revision` is still the entry's current revision, `0` for an entry that doesn't exist. A file without the counter loads with it at its highest entry revision; a repair (`PUT /key-policies`) keeps it at or above every revision readable in the new document, the file it replaces and that file's `.prev`.
+- Adding or renaming a stored field needs a `SchemaVersion` bump (`TestSchemaFieldsPinned`). `last_revision` joined schema 1 without one because no policy file existed before it.
 
 ## Quota rule
 
@@ -82,4 +84,4 @@ Request bodies refuse unknown fields and anything after the JSON value. Key-list
 - Model-specific windows such as `7d_sonnet` are ignored; CPA's own cooldown handles their 429.
 - A reading hovering at the reserve can move a guest's session between accounts.
 - A realtime client secret issued through a plugin access provider can't be checked against that provider's keys; it keeps working until it expires (2 hours at most).
-- Policy revisions restart at 1 when a policy is deleted and created again, so an editor holding the old revision can save over the new one (review r1, F7: needs a stored counter, a schema change).
+- With `home.enabled`, the Gemini model-detail route (`GET /v1beta/models/{model}`) goes to the Home handler (`internal/api/server_routes.go`, `geminiGetHandler` → `handleHomeGeminiModel`), which returns the catalog entry without the policy filter. A key can read a hidden model's catalog entry there; requests for that model are still refused (review r1, F15).

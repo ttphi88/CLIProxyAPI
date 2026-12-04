@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -96,7 +97,41 @@ func DecodeDocument(data []byte) (Document, error) {
 	if doc.Keys == nil {
 		doc.Keys = map[KeyHash]Entry{}
 	}
+	doc.LastRevision = doc.highestRevision()
 	return doc, nil
+}
+
+// highestRevision returns the counter or the highest entry revision,
+// whichever is larger.
+func (d Document) highestRevision() uint64 {
+	highest := d.LastRevision
+	if d.Default != nil {
+		highest = max(highest, d.Default.Revision)
+	}
+	for _, entry := range d.Keys {
+		highest = max(highest, entry.Revision)
+	}
+	return highest
+}
+
+// readableRevision returns the highest counter or entry revision that can be
+// read from the file at path, 0 when there is none. It reads a file the
+// store refused, such as one with another schema, as far as it is JSON.
+func readableRevision(path string) uint64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	root := ojson.ParseBytes(data)
+	if !root.IsObject() {
+		return 0
+	}
+	highest := max(root.Get("last_revision").Uint(), root.Get("default.revision").Uint())
+	root.Get("keys").ForEach(func(_, entry ojson.Result) bool {
+		highest = max(highest, entry.Get("revision").Uint())
+		return true
+	})
+	return highest
 }
 
 // requireEnd refuses input that continues after the first JSON value, such as
@@ -156,7 +191,7 @@ func (s *Store) Document() (Document, error) {
 }
 
 func (d Document) clone() Document {
-	out := Document{Schema: d.Schema, Keys: make(map[KeyHash]Entry, len(d.Keys))}
+	out := Document{Schema: d.Schema, Keys: make(map[KeyHash]Entry, len(d.Keys)), LastRevision: d.LastRevision}
 	if d.Default != nil {
 		def := d.Default.clone()
 		out.Default = &def
@@ -184,7 +219,8 @@ func (d Document) entry(id PolicyID) (Entry, bool) {
 	return entry, ok
 }
 
-// Put sets a policy. expected is the revision the caller last read, 0 to create.
+// Put sets a policy. expected is the revision the caller last read, 0 to
+// create. The new revision comes from the document's counter.
 func (s *Store) Put(id PolicyID, p Policy, expected uint64) (Entry, error) {
 	if err := p.Validate(); err != nil {
 		return Entry{}, err
@@ -199,9 +235,10 @@ func (s *Store) Put(id PolicyID, p Policy, expected uint64) (Entry, error) {
 	if current.Revision != expected {
 		return Entry{}, ErrRevisionMismatch
 	}
-	next := Entry{Policy: p, Revision: current.Revision + 1, UpdatedAt: s.now().UTC()}
-	next = next.clone()
 	doc := snap.doc.clone()
+	doc.LastRevision = doc.highestRevision() + 1
+	next := Entry{Policy: p, Revision: doc.LastRevision, UpdatedAt: s.now().UTC()}
+	next = next.clone()
 	if id.IsDefault {
 		doc.Default = &next
 	} else {
@@ -238,7 +275,9 @@ func (s *Store) Delete(id PolicyID, expected uint64) error {
 }
 
 // Replace writes a whole document. It is the repair path and is accepted only
-// while the store is broken.
+// while the store is broken. The counter never goes back: it starts at or
+// above every revision the new document, the file it replaces and that file's
+// .prev copy hold.
 func (s *Store) Replace(doc Document) error {
 	if err := doc.validate(); err != nil {
 		return err
@@ -251,7 +290,9 @@ func (s *Store) Replace(doc Document) error {
 	if s.cur.Load().err == nil {
 		return ErrStoreNotBroken
 	}
-	return s.writeLocked(doc.clone())
+	doc = doc.clone()
+	doc.LastRevision = max(doc.highestRevision(), readableRevision(s.path), readableRevision(s.path+".prev"))
+	return s.writeLocked(doc)
 }
 
 // writeLocked saves doc and publishes it. The new bytes go to a temp file in

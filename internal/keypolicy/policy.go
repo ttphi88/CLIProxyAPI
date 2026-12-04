@@ -132,6 +132,12 @@ type Document struct {
 	Schema  int               `json:"schema"`
 	Default *Entry            `json:"default,omitempty"`
 	Keys    map[KeyHash]Entry `json:"keys"`
+	// LastRevision is the last revision the store handed out. Every entry's
+	// revision, the default's too, comes from it and it only grows, so an
+	// entry deleted and created again never gets a revision an editor may
+	// still hold. A file written before it existed loads with it at its
+	// highest entry revision.
+	LastRevision uint64 `json:"last_revision"`
 }
 
 // Validate refuses a policy that would be ambiguous or unsafe to enforce.
