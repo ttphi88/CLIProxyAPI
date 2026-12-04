@@ -4,6 +4,7 @@ package auth_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -169,11 +170,12 @@ func TestKeyReserveRefusalUsesAccountsServingTheModel(t *testing.T) {
 
 	gate := gateFor(t, manager, "guest", 20, model)
 	ctx := coreauth.WithAccountGate(context.Background(), gate)
-	_, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Metadata: map[string]any{}})
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{}}
+	_, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, opts)
 	if err == nil {
 		t.Fatal("the only account serving the model is below the reserve; want an error")
 	}
-	refusal := gate.Refusal(err, []string{"codex"}, model)
+	refusal := gate.Refusal(err, opts.SourceFormat, []string{"codex"}, model)
 	if refusal == nil || refusal.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("Refusal(%v) = %+v, want 429", err, refusal)
 	}
@@ -187,10 +189,12 @@ func TestKeyReserveRefusalUsesAccountsServingTheModel(t *testing.T) {
 	}
 }
 
-// TestKeyReserveDecisionsRefusalCountsDecisionsAccountsOnly: the decisions
-// selector reports 404 model_not_found when no eligible account serves the
-// model on /v1/decisions. A blocked account that doesn't serve it there must
-// not turn that 404 into a reserve refusal (review r1, F6).
+// TestKeyReserveDecisionsRefusalCountsDecisionsAccountsOnly: on a decisions
+// request the refusal counts only accounts that serve the model on
+// /v1/decisions, whatever the selector's error (review r1 F6, r2 F16). An
+// account below the reserve that serves the model elsewhere keeps the
+// selector's exact 404 model_not_found when no account serves it on
+// decisions, and its auth_unavailable when the decisions account is down.
 func TestKeyReserveDecisionsRefusalCountsDecisionsAccountsOnly(t *testing.T) {
 	const model = "keyreserve-decisions-model"
 	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
@@ -202,10 +206,32 @@ func TestKeyReserveDecisionsRefusalCountsDecisionsAccountsOnly(t *testing.T) {
 	ctx := coreauth.WithAccountGate(context.Background(), gate)
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIDecisions, Metadata: map[string]any{}}
 	_, err := manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, opts)
-	if err == nil {
-		t.Fatal("no account serves the model on /v1/decisions; want an error")
+	var authErr *coreauth.Error
+	if !errors.As(err, &authErr) || authErr.Code != "model_not_found" || authErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("Execute = %v, want the decisions selector's 404 model_not_found", err)
 	}
-	if refusal := gate.Refusal(err, []string{"codex"}, model); refusal != nil {
-		t.Fatalf("Refusal(%v) = %d %s; the model has no decisions account, so CPA's own error must stand", err, refusal.StatusCode, refusal.Body)
+	if refusal := gate.Refusal(err, opts.SourceFormat, []string{"codex"}, model); refusal != nil {
+		t.Fatalf("Refusal(%v) = %d %s; the model has no decisions account, so the 404 must stand", err, refusal.StatusCode, refusal.Body)
+	}
+
+	// A decisions account that is down: the selector says auth_unavailable,
+	// and the account below the reserve still doesn't count.
+	const down = "keyreserve-decisions-down"
+	registry.GetGlobalRegistry().RegisterClient(down, "codex", []*registry.ModelInfo{{ID: model, SupportsDecisions: true}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(down) })
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{ID: down, Provider: "codex", Status: coreauth.StatusError, Unavailable: true,
+		LastError: &coreauth.Error{Code: "unauthorized", Message: "token revoked", HTTPStatus: http.StatusUnauthorized}}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	_, err = manager.Execute(ctx, []string{"codex"}, cliproxyexecutor.Request{Model: model}, opts)
+	if !errors.As(err, &authErr) || (authErr.Code != "auth_unavailable" && authErr.Code != "auth_not_found") {
+		t.Fatalf("Execute = %v, want the selector's no-account error", err)
+	}
+	if refusal := gate.Refusal(err, opts.SourceFormat, []string{"codex"}, model); refusal != nil {
+		t.Fatalf("Refusal(%v) = %d %s; no decisions account is below the reserve, so CPA's error must stand", err, refusal.StatusCode, refusal.Body)
+	}
+	// The same error on a non-decisions request counts the account below the reserve.
+	if refusal := gate.Refusal(err, sdktranslator.FormatOpenAI, []string{"codex"}, model); refusal == nil || refusal.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("Refusal on a chat request = %+v, want 429: the account below the reserve serves chat", refusal)
 	}
 }

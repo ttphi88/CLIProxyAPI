@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -298,6 +299,83 @@ func TestKeyPolicyDecisionsReserveAnswers429(t *testing.T) {
 	if executor.called() != 0 {
 		t.Fatal("upstream called for a refused decisions request")
 	}
+}
+
+// TestKeyPolicyDecisionsRefusalCountsOnlyDecisionsAccounts: on /v1/decisions
+// the reserve refusal counts only accounts that serve the model there. Here
+// the account below the reserve serves the model on other routes only, and
+// the decisions account is unavailable, so the guest gets the owner's error
+// (review r2, F16).
+func TestKeyPolicyDecisionsRefusalCountsOnlyDecisionsAccounts(t *testing.T) {
+	handler, executor, _ := newKeyPolicyHandler(t, 15)
+	id := "kp-decisions-" + t.Name()
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: keyPolicyModel, SupportsDecisions: true}})
+	t.Cleanup(func() { reg.UnregisterClient(id) })
+	if _, err := handler.AuthManager.Register(context.Background(), &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusError, Unavailable: true,
+		LastError: &coreauth.Error{Code: "unauthorized", Message: "token revoked", HTTPStatus: http.StatusUnauthorized}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, owner := handler.ExecuteWithAuthManager(coreusage.WithAPIKey(context.Background(), keyPolicyOwner), "openai-decisions", keyPolicyModel, nil, "")
+	_, _, guest := handler.ExecuteWithAuthManager(coreusage.WithAPIKey(context.Background(), keyPolicyGuest), "openai-decisions", keyPolicyModel, nil, "")
+	if owner == nil || owner.StatusCode < http.StatusInternalServerError {
+		t.Fatalf("owner = %+v, want CPA's 5xx for an unavailable decisions account", owner)
+	}
+	if guest == nil || guest.StatusCode != owner.StatusCode || string(guest.Body) != string(owner.Body) || guest.Headers.Get("Retry-After") != owner.Headers.Get("Retry-After") {
+		t.Fatalf("guest = %+v (body %s), want the owner's %d %v (body %s): the account below the reserve can't serve decisions",
+			guest, guestBody(guest), owner.StatusCode, owner.Error, owner.Body)
+	}
+	if executor.called() != 0 {
+		t.Fatalf("upstream called %d times", executor.called())
+	}
+}
+
+// TestKeyPolicyDecisionsKeeps404ForAModelWithoutDecisionsAccounts: a
+// decisions request for a model that no account serves on /v1/decisions keeps
+// CPA's 404 for a key with a reserve, even when the only account serving the
+// model elsewhere is below the reserve. With a forced provider the request
+// reaches the decisions selector, whose 404 model_not_found must stand.
+func TestKeyPolicyDecisionsKeeps404ForAModelWithoutDecisionsAccounts(t *testing.T) {
+	cases := map[string]func(h *BaseAPIHandler, key string) *interfaces.ErrorMessage{
+		"no decisions provider": func(h *BaseAPIHandler, key string) *interfaces.ErrorMessage {
+			_, _, errMsg := h.ExecuteWithAuthManager(coreusage.WithAPIKey(context.Background(), key), "openai-decisions", keyPolicyModel, nil, "")
+			return errMsg
+		},
+		"forced provider": func(h *BaseAPIHandler, key string) *interfaces.ErrorMessage {
+			_, errMsg := h.ExecuteProtocolWithAuthManager(coreusage.WithAPIKey(context.Background(), key), ProtocolExecutionRequest{
+				EntryProtocol: "openai-decisions", ExitProtocol: "openai-decisions", ForcedProvider: "codex", Model: keyPolicyModel,
+			})
+			return errMsg
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			handler, executor, _ := newKeyPolicyHandler(t, 15)
+			owner, guest := run(handler, keyPolicyOwner), run(handler, keyPolicyGuest)
+			for who, msg := range map[string]*interfaces.ErrorMessage{"owner": owner, "guest": guest} {
+				if msg == nil || msg.StatusCode != http.StatusNotFound {
+					t.Fatalf("%s = %+v, want 404", who, msg)
+				}
+				var authErr *coreauth.Error
+				if name == "forced provider" && (!errors.As(msg.Error, &authErr) || authErr.Code != "model_not_found") {
+					t.Fatalf("%s = %d %v (%T), want the decisions selector's model_not_found", who, msg.StatusCode, msg.Error, msg.Error)
+				}
+			}
+			if guest.Error.Error() != owner.Error.Error() {
+				t.Fatalf("guest error %q, want the owner's %q", guest.Error, owner.Error)
+			}
+			if executor.called() != 0 {
+				t.Fatalf("upstream called %d times", executor.called())
+			}
+		})
+	}
+}
+
+func guestBody(msg *interfaces.ErrorMessage) string {
+	if msg == nil {
+		return ""
+	}
+	return string(msg.Body)
 }
 
 // bootstrapFailExecutor fails the stream of the first account before the
