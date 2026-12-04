@@ -467,6 +467,11 @@ func (h *BaseAPIHandler) executeStreamWithAuthManager(ctx context.Context, handl
 
 func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context, entryProtocol, exitProtocol, modelName string, rawJSON []byte, alt string, allowImageModel bool, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
 	originalRequestedModel := modelName
+	ctx, keyGate, keyErr := h.admitKeyPolicy(ctx, originalRequestedModel) // fork: client-key policy
+	if keyErr != nil {
+		data, errs := refusedStream(keyErr)
+		return data, nil, errs
+	}
 	// Speech-only models are reachable solely through the speech entry protocol.
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
 	var routeDecision modelRouteDecision
@@ -580,6 +585,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
+		errMsg = keyPolicyRefusal(keyGate, errMsg, err, providers, normalizedModel) // fork: client-key policy
 		lifecycle.completeError(ctx, errMsg)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
@@ -801,6 +807,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			} else {
 				bootstrapErr = executionErrorMessage(enrichAuthSelectionError(retryErr, providers, normalizedModel))
 			}
+			bootstrapErr = keyPolicyRefusal(keyGate, bootstrapErr, retryErr, providers, normalizedModel) // fork: client-key policy
 			break
 		}
 		if retryResult == nil {

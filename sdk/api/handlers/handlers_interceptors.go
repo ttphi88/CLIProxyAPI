@@ -960,6 +960,7 @@ func (h *BaseAPIHandler) WriteModelListResponse(c *gin.Context, sourceFormat str
 		}
 	}
 
+	body = h.filterModelListForKey(c, body) // fork: hide models the client key may not call
 	rawResponseHeaders := http.Header{
 		"Content-Type": []string{"application/json; charset=utf-8"},
 	}

@@ -644,6 +644,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	if codexResponseSteering {
 		duplexInput = input
 	}
+	if h.KeyPolicyRefusesDuplex(c) { // fork: duplex follow-ups skip the account pick, so keys with a policy use per-turn picks
+		duplexInput = nil
+	}
 	downstreamSessionKey := websocketDownstreamSessionKey(c.Request)
 	retainResponsesWebsocketToolCaches(downstreamSessionKey)
 	clientIP := websocketClientAddress(c)
