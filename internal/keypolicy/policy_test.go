@@ -93,13 +93,14 @@ func TestPolicyAllowsModel(t *testing.T) {
 
 // TestSchemaFieldsPinned fails when a stored field is added, removed or
 // renamed without bumping SchemaVersion, because an older CPA or CPAMP would
-// refuse or misread the file.
+// refuse or misread the file. Document's last_revision joined schema 1
+// without a bump because no policy file existed before it (review r1, F7).
 func TestSchemaFieldsPinned(t *testing.T) {
 	if SchemaVersion != 1 {
 		t.Fatalf("SchemaVersion changed to %d: update the pinned field lists below for the new schema", SchemaVersion)
 	}
 	for typ, want := range map[reflect.Type][]string{
-		reflect.TypeOf(Document{}):  {"default", "keys", "schema"},
+		reflect.TypeOf(Document{}):  {"default", "keys", "last_revision", "schema"},
 		reflect.TypeOf(Entry{}):     {"Policy", "revision", "updated_at"},
 		reflect.TypeOf(Policy{}):    {"models", "note", "reserves", "unknown_quota"},
 		reflect.TypeOf(ModelRule{}): {"allow", "mode"},
