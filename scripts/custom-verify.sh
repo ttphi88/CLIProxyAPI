@@ -6,7 +6,10 @@
 #   smoke  Start the real proxy against a local mock upstream with
 #          CPA_REQUEST_LOG_DB set, send requests through it, and read them back
 #          with reqlog: bodies rebuild byte for byte, keys are masked, a failed
-#          request keeps the upstream error. No accounts or network needed.
+#          request keeps the upstream error. Then start a second proxy with
+#          CPA_KEY_POLICY_FILE set and check client-key policies: model lists,
+#          quota reserves, route refusals, key lifecycle and a missing policy
+#          file. No accounts or network needed.
 #
 # Prints one PASS or FAIL line per check and ends with "RESULT: PASS" or
 # "RESULT: FAIL" and the evidence folder; exit code 0 means every check passed.
@@ -21,6 +24,12 @@ set -euo pipefail
 FLAKY='^TestServerResponsesWebsocketReauthorizesEachTurn$' # same list as custom-update.sh
 CLIENT_KEY=verify-client-key
 UPSTREAM_KEY=verify-upstream-key
+MGMT_KEY=verify-management-key
+KP_OWNER=verify-kp-owner         # key-policy proxy: no policy
+KP_GUEST=verify-kp-guest         # kp-model-x only
+KP_RESERVE=verify-kp-reserve     # both models, 20% weekly reserve
+KP_ROT_OLD=verify-kp-rotate-old  # created, rotated and deleted through management
+KP_ROT_NEW=verify-kp-rotate-new
 failures=0
 pids=()
 
@@ -28,7 +37,7 @@ main() {
   local mode=${1:-all}
   case $mode in
     check | smoke | all) ;;
-    -h | --help) sed -n '2,19p' "$0"; return 0 ;;
+    -h | --help) sed -n '2,22p' "$0"; return 0 ;;
     *) die "Unknown mode $mode. Use check, smoke or all." ;;
   esac
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -89,7 +98,10 @@ step() {
 }
 
 check() {
-  local fork=(internal/reqlogdb internal/logging/request_logger_sqlite.go cmd/reqlog scripts/verify)
+  local fork=(internal/reqlogdb internal/logging/request_logger_sqlite.go cmd/reqlog scripts/verify
+    internal/keypolicy sdk/cliproxy/auth/account_gate.go sdk/cliproxy/auth/account_gate_keyreserve_test.go
+    sdk/api/handlers/key_policy.go sdk/api/handlers/key_policy_test.go internal/api/server_keypolicy.go
+    internal/api/server_keypolicy_test.go internal/api/handlers/management/key_policy_keys.go)
   gofmt_clean() {
     local bad
     bad=$(gofmt -l "${fork[@]}")
@@ -97,9 +109,14 @@ check() {
   }
   export CGO_ENABLED=1
   step "gofmt on the fork's code" gofmt_clean
-  step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/...
+  step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/... ./internal/keypolicy/
   step "go test reqlogdb, logging, api" go test -skip "$FLAKY" ./internal/reqlogdb/ ./internal/logging/ ./internal/api/...
+  step "go test keypolicy, handlers, auth key reserve" go_test_keypolicy
   step "go build ./cmd/..." go build -o /dev/null ./cmd/...
+}
+
+go_test_keypolicy() {
+  go test ./internal/keypolicy/ ./sdk/api/handlers/ && go test -run KeyReserve ./sdk/cliproxy/auth/
 }
 
 # expect <description> <command...>: a smoke assertion.
@@ -129,9 +146,11 @@ free_port() {
   return 1
 }
 
-sha256_prefix() {
-  if command -v sha256sum >/dev/null; then printf '%s' "$1" | sha256sum | cut -c1-8; else printf '%s' "$1" | shasum -a 256 | cut -c1-8; fi
+sha256_hex() {
+  if command -v sha256sum >/dev/null; then printf '%s' "$1" | sha256sum | cut -d' ' -f1; else printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; fi
 }
+
+sha256_prefix() { sha256_hex "$1" | cut -c1-8; }
 
 # post <name> <body file> [curl args...]: send a body to /v1/responses, save the
 # response to <name>.out, print the HTTP status.
@@ -183,7 +202,9 @@ api-keys:
         - api-key: "$UPSTREAM_KEY"
 EOF
   # The proxy writes downloaded assets (static/) to its working directory.
-  (cd "$run" && CPA_REQUEST_LOG_DB="$run/requests.sqlite" exec "$bin/cpa" --config "$run/config.yaml" >"$run/cpa.log" 2>&1) &
+  # MANAGEMENT_PASSWORD only lets the key-policy check see that management answers.
+  (cd "$run" && CPA_REQUEST_LOG_DB="$run/requests.sqlite" MANAGEMENT_PASSWORD="$MGMT_KEY" CPA_KEY_POLICY_FILE='' \
+    exec "$bin/cpa" --config "$run/config.yaml" >"$run/cpa.log" 2>&1) &
   pids+=($!)
 
   # Doctor: ready means the authenticated model list answers, not just the port.
@@ -248,6 +269,243 @@ EOF
     "${rl[@]}" show "$i" upstream
   done >"$stored" 2>&1
   expect "no stored header or upstream record contains a full key" not_grep "$CLIENT_KEY|$UPSTREAM_KEY" "$stored"
+
+  expect "key policies off: /v0/management/key-policies answers 404 while management answers" management_off
+  smoke_keypolicy "$bin" "$run/kp" "$(cat "$run/mock.port")"
+}
+
+management_off() {
+  local m=(-s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $MGMT_KEY")
+  test "$(curl "${m[@]}" "http://127.0.0.1:$PORT/v0/management/key-policies")" = 404 &&
+    test "$(curl "${m[@]}" "http://127.0.0.1:$PORT/v0/management/api-keys")" = 200
+}
+
+# Client-key policies: a second proxy with CPA_KEY_POLICY_FILE set and two mock
+# accounts, /a serving kp-model-x and /b serving kp-model-y.
+smoke_keypolicy() {
+  KP_BIN=$1 KP_DIR=$2 MOCK=$3
+  mkdir -p "$KP_DIR/auths"
+  KP_PORT=$(free_port) || die "No free local port found for the key-policy proxy."
+  cat >"$KP_DIR/config.yaml" <<EOF
+config-version: 8
+server:
+  host: "127.0.0.1"
+  port: $KP_PORT
+access:
+  api-keys:
+    - "$KP_OWNER"
+oauth:
+  auth-dir: "$KP_DIR/auths"
+observability:
+  logs:
+    request-log: false
+    logging-to-file: false
+api-keys:
+  codex:
+    - name: verify-kp-a
+      base-url: "http://127.0.0.1:$MOCK/a/v1"
+      keys:
+        - api-key: "$UPSTREAM_KEY-a"
+      models:
+        - name: kp-upstream-x
+          alias: kp-model-x
+    - name: verify-kp-b
+      base-url: "http://127.0.0.1:$MOCK/b/v1"
+      keys:
+        - api-key: "$UPSTREAM_KEY-b"
+      models:
+        - name: kp-upstream-y
+          alias: kp-model-y
+EOF
+  printf '%s\n' '{"schema":1,"keys":{}}' >"$KP_DIR/key-policies.json"
+  if ! { kp_start && test "$(kp_get ready "$KP_OWNER" /v1/models)" = 200; }; then
+    echo "FAIL smoke: key-policy proxy ready (see $SHOW/run/kp/cpa.log)"
+    failures=$((failures + 1))
+    return
+  fi
+  echo "PASS smoke: key-policy proxy ready on port $KP_PORT"
+
+  local guest='{"models":{"mode":"allowlist","allow":["kp-model-x"]}}'
+  local reserve='{"models":{"mode":"allowlist","allow":["kp-model-x","kp-model-y"]},"reserves":[{"window":"weekly","min_left_percent":20}]}'
+  expect "management creates the guest and reserve keys with their policies" kp_create_keys "$guest" "$reserve"
+
+  # 1. A disallowed model is refused before any account is touched.
+  local before after
+  before=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  expect "a key allowed only kp-model-x gets 403 model_not_allowed for kp-model-y" \
+    kp_expect y1 "$KP_GUEST" kp-model-y 403 model_not_allowed
+  after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  expect "the mock upstream received no request for it (count $before before, $after after)" test "$before" = "$after"
+
+  # 2. Model lists show only allowed models.
+  kp_get models-guest "$KP_GUEST" /v1/models >/dev/null
+  expect "that key's /v1/models lists only kp-model-x" \
+    test "$(grep -o '"id":"[^"]*"' "$OUT/kp-models-guest.out" | sort -u | tr -d '\n')" = '"id":"kp-model-x"'
+  expect "GET /v1/models/kp-model-y answers 404 for that key" test "$(kp_get detail-y "$KP_GUEST" /v1/models/kp-model-y)" = 404
+
+  # 3. The weekly reserve: account a reports 85% of the week used.
+  local now reset_a reset_b
+  now=$(date +%s)
+  reset_a=$((now + 3 * 86400))
+  reset_b=$((now + 86400))
+  curl -s -X POST "http://127.0.0.1:$MOCK/_mock/quota?account=a&used=85&reset_at=$reset_a" >/dev/null
+  expect "a key without a policy gets 200 on account a, and CPA records its 85% weekly use" \
+    kp_expect x1 "$KP_OWNER" kp-model-x 200 ""
+  expect "the 20%-reserve key gets 429 key_reserve_exhausted with Retry-After at account a's weekly reset" \
+    kp_reserve_refused x2 kp-model-x "$reset_a"
+  expect "a key without a policy still gets 200 on that account" kp_expect x3 "$KP_OWNER" kp-model-x 200 ""
+
+  # 4. Retry-After comes only from accounts that serve the requested model.
+  curl -s -X POST "http://127.0.0.1:$MOCK/_mock/quota?account=b&used=90&reset_at=$reset_b" >/dev/null
+  expect "account b (kp-model-y) reports 90% used, resetting sooner" kp_expect y2 "$KP_OWNER" kp-model-y 200 ""
+  expect "kp-model-x's Retry-After still comes from account a only" kp_reserve_refused x4 kp-model-x "$reset_a"
+  expect "kp-model-y's Retry-After comes from account b" kp_reserve_refused y3 kp-model-y "$reset_b"
+
+  # 5. Non-model routes are refused.
+  expect "a key with a policy gets 403 route_not_allowed on /v1/images/generations" kp_route_refused
+
+  # 6. Key lifecycle through CPA.
+  expect "management creates a key with its policy, rotation moves the policy and locks out the old key, delete removes both" \
+    kp_lifecycle "$guest"
+
+  # 7. A missing policy file fails closed until management repairs it.
+  kp_stop
+  cp "$KP_DIR/key-policies.json" "$OUT/key-policies.saved.json"
+  rm -f "$KP_DIR/key-policies.json"
+  if ! kp_start; then
+    echo "FAIL smoke: key-policy proxy restarts without its policy file (see $SHOW/run/kp/cpa.log)"
+    failures=$((failures + 1))
+    return
+  fi
+  expect "with the policy file missing, an authenticated request gets 503 key_policy_unavailable" kp_broken
+  expect "the management API still answers and reports the store broken" \
+    kp_mgmt_grep GET /key-policies '"status":"broken"'
+  expect "PUT /v0/management/key-policies repairs it" kp_repair
+}
+
+# kp_start starts the key-policy proxy and waits until it answers /healthz.
+kp_start() {
+  (cd "$KP_DIR" && CPA_KEY_POLICY_FILE="$KP_DIR/key-policies.json" MANAGEMENT_PASSWORD="$MGMT_KEY" \
+    exec "$KP_BIN/cpa" --config "$KP_DIR/config.yaml" >>"$KP_DIR/cpa.log" 2>&1) &
+  KP_PID=$!
+  pids+=("$KP_PID")
+  local i
+  for i in $(seq 1 60); do
+    [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$KP_PORT/healthz" || true) == 200 ]] && return 0
+    kill -0 "$KP_PID" 2>/dev/null || return 1
+    sleep 1
+  done
+  return 1
+}
+
+kp_stop() {
+  kill "$KP_PID" 2>/dev/null || true
+  wait "$KP_PID" 2>/dev/null || true
+}
+
+# kp_get <name> <key> <path>: GET with a client key, save body and headers, print the status.
+kp_get() {
+  curl -sS -o "$OUT/kp-$1.out" -D "$OUT/kp-$1.headers" -w '%{http_code}' -H "Authorization: Bearer $2" "http://127.0.0.1:$KP_PORT$3"
+}
+
+# kp_post <name> <key> <path> <body>: POST with a client key, print the status.
+kp_post() {
+  curl -sS -o "$OUT/kp-$1.out" -D "$OUT/kp-$1.headers" -w '%{http_code}' -H "Authorization: Bearer $2" \
+    -H 'Content-Type: application/json' --data-binary "$4" "http://127.0.0.1:$KP_PORT$3"
+}
+
+# kp_expect <name> <key> <model> <status> <error code or "">: POST /v1/responses and check the answer.
+kp_expect() {
+  local got
+  got=$(kp_post "$1" "$2" /v1/responses '{"model":"'"$3"'","input":"key policy smoke"}')
+  echo "kp_expect $1: status $got, body $(head -c 400 "$OUT/kp-$1.out")"
+  test "$got" = "$4" || return 1
+  [[ -z $5 ]] || grep -q "\"code\":\"$5\"" "$OUT/kp-$1.out"
+}
+
+# kp_reserve_refused <name> <model> <unix reset>: 429 key_reserve_exhausted with
+# Retry-After pointing at the reset (within 30 s).
+kp_reserve_refused() {
+  kp_expect "$1" "$KP_RESERVE" "$2" 429 key_reserve_exhausted || return 1
+  local ra want
+  ra=$(grep -i '^retry-after:' "$OUT/kp-$1.headers" | tr -dc '0-9')
+  want=$(($3 - $(date +%s)))
+  echo "kp_reserve_refused $1: Retry-After $ra, want about $want"
+  [[ -n $ra ]] && ((ra >= want - 30 && ra <= want + 30))
+}
+
+kp_route_refused() {
+  local got
+  got=$(kp_post images "$KP_GUEST" /v1/images/generations '{"model":"kp-model-x","prompt":"x"}')
+  echo "kp_route_refused: status $got, body $(cat "$OUT/kp-images.out")"
+  test "$got" = 403 && grep -q '"code":"route_not_allowed"' "$OUT/kp-images.out"
+}
+
+kp_broken() {
+  local got
+  got=$(kp_get broken "$KP_OWNER" /v1/models)
+  echo "kp_broken: status $got, body $(cat "$OUT/kp-broken.out")"
+  test "$got" = 503 && grep -q '"code":"key_policy_unavailable"' "$OUT/kp-broken.out"
+}
+
+# kp_mgmt <method> <path> [body]: call /v0/management, save the body to kp-mgmt.out, print the status.
+kp_mgmt() {
+  local args=(-sS -o "$OUT/kp-mgmt.out" -w '%{http_code}' -X "$1" -H "Authorization: Bearer $MGMT_KEY")
+  [[ -z ${3:-} ]] || args+=(-H 'Content-Type: application/json' --data-binary "$3")
+  curl "${args[@]}" "http://127.0.0.1:$KP_PORT/v0/management$2"
+}
+
+kp_mgmt_grep() {
+  local code
+  code=$(kp_mgmt "$1" "$2")
+  echo "kp_mgmt $1 $2: $code $(cat "$OUT/kp-mgmt.out")"
+  test "$code" = 200 && grep -q "$3" "$OUT/kp-mgmt.out"
+}
+
+kp_create_keys() {
+  local key policy code
+  for key in "$KP_GUEST" "$KP_RESERVE"; do
+    policy=$1
+    [[ $key == "$KP_RESERVE" ]] && policy=$2
+    code=$(kp_mgmt POST /key-policies/keys '{"key":"'"$key"'","policy":'"$policy"'}')
+    echo "create $key: $code $(cat "$OUT/kp-mgmt.out")"
+    [[ $code == 200 ]] || return 1
+    test "$(kp_get "ready-$key" "$key" /v1/models)" = 200 || return 1
+  done
+}
+
+kp_lifecycle() {
+  local old new code
+  old=$(sha256_hex "$KP_ROT_OLD")
+  new=$(sha256_hex "$KP_ROT_NEW")
+  code=$(kp_mgmt POST /key-policies/keys '{"key":"'"$KP_ROT_OLD"'","policy":'"$1"'}')
+  echo "create: $code $(cat "$OUT/kp-mgmt.out")"
+  [[ $code == 200 ]] || return 1
+  kp_expect rot1 "$KP_ROT_OLD" kp-model-y 403 model_not_allowed || return 1
+  code=$(kp_mgmt POST "/key-policies/keys/$old/rotate" '{"new_key":"'"$KP_ROT_NEW"'"}')
+  echo "rotate: $code $(cat "$OUT/kp-mgmt.out")"
+  [[ $code == 200 ]] || return 1
+  kp_mgmt_grep GET /key-policies "\"$new\"" || return 1
+  if grep -q "\"$old\"" "$OUT/kp-mgmt.out"; then echo "the old key's policy is still stored"; return 1; fi
+  kp_expect rot2 "$KP_ROT_NEW" kp-model-y 403 model_not_allowed || return 1 # the policy moved
+  kp_expect rot3 "$KP_ROT_OLD" kp-model-x 401 "" || return 1
+  code=$(kp_mgmt DELETE "/key-policies/keys/$new")
+  echo "delete: $code $(cat "$OUT/kp-mgmt.out")"
+  [[ $code == 200 ]] || return 1
+  kp_expect rot4 "$KP_ROT_NEW" kp-model-x 401 "" || return 1
+  kp_mgmt_grep GET /key-policies '"status":"ok"' || return 1
+  if grep -q "\"$new\"" "$OUT/kp-mgmt.out"; then echo "the deleted key's policy is still stored"; return 1; fi
+  kp_mgmt_grep GET /api-keys "$KP_OWNER" || return 1
+  ! grep -q "$KP_ROT_NEW" "$OUT/kp-mgmt.out"
+}
+
+kp_repair() {
+  local code
+  code=$(kp_mgmt PUT /key-policies "$(cat "$OUT/key-policies.saved.json")")
+  echo "repair: $code $(cat "$OUT/kp-mgmt.out")"
+  [[ $code == 200 ]] || return 1
+  test "$(kp_get repaired "$KP_OWNER" /v1/models)" = 200 &&
+    kp_expect repaired-guest "$KP_GUEST" kp-model-y 403 model_not_allowed
 }
 
 # row_id <rows> <status> <n>: the id of the n-th oldest row with that status.
