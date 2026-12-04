@@ -233,3 +233,155 @@ func TestKeyPolicyFiltersModelListsAndDuplex(t *testing.T) {
 		t.Fatal("model visibility does not follow the policy")
 	}
 }
+
+// TestKeyPolicyRefusesARepeatedModelField: the check reads the first "model"
+// key, while an upstream parser may read the last one; a body that names the
+// model twice is refused before any account is touched (review r1, F1).
+func TestKeyPolicyRefusesARepeatedModelField(t *testing.T) {
+	bodies := []string{
+		`{"model":"` + keyPolicyModel + `","input":"x","stream":false,"model":"` + keyPolicyOther + `"}`,
+		`{"model":"` + keyPolicyModel + `","input":"x","\u006dodel":"` + keyPolicyOther + `"}`,
+	}
+	run := map[string]func(h *BaseAPIHandler, ctx context.Context, body []byte) *interfaces.ErrorMessage{
+		"execute": func(h *BaseAPIHandler, ctx context.Context, body []byte) *interfaces.ErrorMessage {
+			_, _, errMsg := h.ExecuteWithAuthManager(ctx, "openai-response", keyPolicyModel, body, "")
+			return errMsg
+		},
+		"stream": func(h *BaseAPIHandler, ctx context.Context, body []byte) *interfaces.ErrorMessage {
+			data, _, errs := h.ExecuteStreamWithAuthManager(ctx, "openai-response", keyPolicyModel, body, "")
+			if data != nil {
+				for range data {
+				}
+			}
+			var last *interfaces.ErrorMessage
+			for msg := range errs {
+				if msg != nil {
+					last = msg
+				}
+			}
+			return last
+		},
+	}
+	for name, call := range run {
+		for i, body := range bodies {
+			t.Run(name+"/"+strconv.Itoa(i), func(t *testing.T) {
+				handler, executor, _ := newKeyPolicyHandler(t, 80)
+				errMsg := call(handler, coreusage.WithAPIKey(context.Background(), keyPolicyGuest), []byte(body))
+				if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+					t.Fatalf("body %s: %+v, want 400", body, errMsg)
+				}
+				if executor.called() != 0 {
+					t.Fatalf("upstream called %d times for a body naming the model twice", executor.called())
+				}
+			})
+		}
+	}
+}
+
+// TestKeyPolicyDecisionsReserveAnswers429: the decisions selector reports
+// model_not_found when no account was eligible, including when the reserve
+// excluded the only decisions-capable one (review r1, F6).
+func TestKeyPolicyDecisionsReserveAnswers429(t *testing.T) {
+	handler, executor, reset := newKeyPolicyHandler(t, 15)
+	id := "kp-account-" + t.Name()
+	reg := registry.GetGlobalRegistry()
+	reg.UnregisterClient(id)
+	reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: keyPolicyModel, SupportsDecisions: true}})
+	_, _, errMsg := handler.ExecuteWithAuthManager(coreusage.WithAPIKey(context.Background(), keyPolicyGuest), "openai-decisions", keyPolicyModel, nil, "")
+	if errMsg == nil || errMsg.StatusCode != http.StatusTooManyRequests || refusalCode(t, errMsg) != "key_reserve_exhausted" {
+		t.Fatalf("decisions below the reserve = %+v, want 429 key_reserve_exhausted", errMsg)
+	}
+	retryAfter, _ := strconv.ParseInt(errMsg.Headers.Get("Retry-After"), 10, 64)
+	if want := time.Until(reset).Seconds(); float64(retryAfter) < want-5 || float64(retryAfter) > want+5 {
+		t.Fatalf("Retry-After = %d, want about %.0f", retryAfter, want)
+	}
+	if executor.called() != 0 {
+		t.Fatal("upstream called for a refused decisions request")
+	}
+}
+
+// bootstrapFailExecutor fails the stream of the first account before the
+// first byte with a 500.
+type bootstrapFailExecutor struct{ keyPolicyExecutor }
+
+func (e *bootstrapFailExecutor) ExecuteStream(_ context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	e.mu.Lock()
+	e.calls++
+	e.mu.Unlock()
+	chunks := make(chan coreexecutor.StreamChunk, 1)
+	chunks <- coreexecutor.StreamChunk{Err: &coreauth.Error{Code: "upstream_error", Message: "upstream failed on " + auth.ID, HTTPStatus: http.StatusInternalServerError}}
+	close(chunks)
+	return &coreexecutor.StreamResult{Chunks: chunks}, nil
+}
+
+// TestKeyPolicyBootstrapRetryKeepsTheOriginal5xx: when an allowed account
+// fails before the first byte and the retry finds no account, CPA keeps the
+// original 5xx; another account at the reserve must not turn it into 429
+// key_reserve_exhausted (review r1, F9).
+func TestKeyPolicyBootstrapRetryKeepsTheOriginal5xx(t *testing.T) {
+	executor := &bootstrapFailExecutor{}
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	manager.RegisterExecutor(executor)
+	reset := time.Now().Add(40 * time.Hour)
+	for id, left := range map[string]int{"kp-bootstrap-allowed": 80, "kp-bootstrap-reserved": 15} {
+		registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: keyPolicyModel}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		quota := coreauth.QuotaState{ObservedAt: time.Now(), Signals: map[string]string{
+			"X-Codex-Primary-Used-Percent":   strconv.Itoa(100 - left),
+			"X-Codex-Primary-Window-Minutes": "10080",
+			"X-Codex-Primary-Reset-At":       strconv.FormatInt(reset.Unix(), 10),
+		}}
+		if _, err := manager.Register(context.Background(), &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusActive, Quota: quota}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := keypolicy.OpenStore(filepath.Join(t.TempDir(), "key-policies.json"))
+	if err := store.Replace(keypolicy.Document{Schema: keypolicy.SchemaVersion}); err != nil {
+		t.Fatal(err)
+	}
+	policy := keypolicy.Policy{Models: keypolicy.ModelRule{Mode: keypolicy.ModelsAll}, Reserves: []keypolicy.Reserve{{Window: keypolicy.WindowWeekly, MinLeftPercent: 20}}}
+	if _, err := store.Put(keypolicy.PolicyID{Hash: keypolicy.HashKey(keyPolicyGuest)}, policy, 0); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &sdkconfig.SDKConfig{}
+	cfg.Streaming.BootstrapRetries = 1
+	handler := NewBaseAPIHandlers(cfg, manager)
+	handler.KeyPolicy = keypolicy.NewEnforcer(store)
+
+	data, _, errs := handler.ExecuteStreamWithAuthManager(coreusage.WithAPIKey(context.Background(), keyPolicyGuest), "openai", keyPolicyModel, []byte(`{"model":"`+keyPolicyModel+`"}`), "")
+	if data != nil {
+		for range data {
+		}
+	}
+	var last *interfaces.ErrorMessage
+	for msg := range errs {
+		if msg != nil {
+			last = msg
+		}
+	}
+	if last == nil || last.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("stream after a 5xx on the only allowed account = %+v (calls %d), want the original 500", last, executor.called())
+	}
+}
+
+// TestKeyPolicyShowsAllowedClaudeEncodedModelDetail: the Anthropic-format
+// detail route looks the encoded ID up in the filtered list (review r1, F13).
+func TestKeyPolicyShowsAllowedClaudeEncodedModelDetail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler, _, _ := newKeyPolicyHandler(t, 80)
+	// keyPolicyModel ("kp-allowed-model") and keyPolicyOther ("kp-other-model"), encoded.
+	const allowed, other = "claude-fable-5-dd-ledom-dewolla-pk", "claude-fable-5-dd-ledom-rehto-pk"
+	list := []byte(`{"data":[{"id":"` + allowed + `","type":"model"},{"id":"` + other + `","type":"model"}],"has_more":false,"first_id":"` + allowed + `","last_id":"` + other + `"}`)
+	for id, want := range map[string]int{allowed: http.StatusOK, other: http.StatusNotFound} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodGet, "/v1/models/"+id, nil)
+		c.Request = req.WithContext(coreusage.WithAPIKey(req.Context(), keyPolicyGuest))
+		c.Set(ModelDetailIDContextKey, id)
+		handler.WriteModelListResponse(c, "claude", list)
+		if rec.Code != want {
+			t.Errorf("guest detail %s = %d %s, want %d", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+}

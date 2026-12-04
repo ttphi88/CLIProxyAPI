@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -68,11 +69,18 @@ func (e *Enforcer) policyFor(apiKey string) (Policy, bool, *interfaces.ErrorMess
 }
 
 // Admit checks the model the client sent. For a policy with reserves it
-// returns the gate that keeps the request off accounts at or below them.
-func (e *Enforcer) Admit(apiKey, requestedModel string, accounts AccountLister) (*Gate, *interfaces.ErrorMessage) {
+// returns the gate that keeps the request off accounts at or below them. body
+// is the request body as the client sent it; one that names "model" twice is
+// refused, because the check reads the first while an upstream parser may
+// read the last.
+func (e *Enforcer) Admit(apiKey, requestedModel string, body []byte, accounts AccountLister) (*Gate, *interfaces.ErrorMessage) {
 	policy, ok, refusal := e.policyFor(apiKey)
 	if refusal != nil || !ok {
 		return nil, refusal
+	}
+	if repeatsModelField(body) {
+		return nil, newRefusal(http.StatusBadRequest, "invalid_request_error", "duplicate_model_field",
+			`the request body names "model" more than once`, 0)
 	}
 	if !policy.AllowsModel(requestedModel) {
 		return nil, newRefusal(http.StatusForbidden, "permission_error", "model_not_allowed",
@@ -82,6 +90,35 @@ func (e *Enforcer) Admit(apiKey, requestedModel string, accounts AccountLister) 
 		return nil, nil
 	}
 	return &Gate{policy: policy, now: e.now, accounts: accounts}, nil
+}
+
+// repeatsModelField reports whether a JSON object body has more than one
+// top-level "model" key, comparing names after decoding escapes.
+func repeatsModelField(body []byte) bool {
+	root := ojson.ParseBytes(body)
+	if !root.IsObject() {
+		return false
+	}
+	seen, repeated := false, false
+	root.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() == "model" {
+			repeated = seen
+			seen = true
+		}
+		return !repeated
+	})
+	return repeated
+}
+
+// AdmitAnonymous refuses a request that authenticated to no client key, which
+// happens when the key list is empty: upstream then lets every request
+// through, while a proxy with key policies must fail closed.
+func (e *Enforcer) AdmitAnonymous() *interfaces.ErrorMessage {
+	if e == nil {
+		return nil
+	}
+	return newRefusal(http.StatusUnauthorized, "authentication_error", "no_client_keys",
+		"no client API key is configured; with API key policies on, requests need a client key", 0)
 }
 
 // AdmitRoute refuses every route outside modelRoutes for a key with a policy,
@@ -134,11 +171,19 @@ func (e *Enforcer) FilterModelList(apiKey string, body []byte) []byte {
 			continue
 		}
 		filtered = true
+		// Anthropic-format lists (with first_id) carry non-Claude models as
+		// claude-fable-5-dd-<reversed id>, which /v1/messages decodes before
+		// the model check; the list is checked the same way.
+		claudeList := field == "data" && root.Get("first_id").Exists()
 		kept := make([]string, 0, len(list.Array()))
 		var ids []string
 		for _, item := range list.Array() {
 			id := modelListID(field, item)
-			if id == "" || !allows(id) {
+			checked := id
+			if claudeList {
+				checked = claudemodels.ResolveClaudeModelIDPrefix(id)
+			}
+			if id == "" || !allows(checked) {
 				continue
 			}
 			kept = append(kept, item.Raw)
@@ -148,7 +193,7 @@ func (e *Enforcer) FilterModelList(apiKey string, body []byte) []byte {
 			log.WithError(err).Warn("key policy: could not filter the model list")
 			return []byte(`{"object":"list","data":[]}`)
 		}
-		if field == "data" && root.Get("first_id").Exists() {
+		if claudeList {
 			setOrNull(doc, "first_id", ids, 0)
 			setOrNull(doc, "last_id", ids, len(ids)-1)
 		}
@@ -239,13 +284,24 @@ func judge(policy Policy, auth *coreauth.Auth, now time.Time) (usableAt time.Tim
 // key_reserve_exhausted when the gate blocked an account that serves the
 // model. It returns nil when CPA's own error should stand.
 func (g *Gate) Refusal(err error, providers []string, model string) *interfaces.ErrorMessage {
-	if g == nil || err == nil || g.accounts == nil || !noAccountError(err) {
+	if g == nil || err == nil || g.accounts == nil {
 		return nil
 	}
+	code := noAccountCode(err)
+	if code == "" {
+		return nil
+	}
+	// The decisions selector says model_not_found when no account that serves
+	// the model on /v1/decisions was eligible; only those accounts count, so
+	// a model no account serves there keeps its 404.
+	decisions := code == "model_not_found"
 	now := g.now()
 	var earliest time.Time
 	blockedCount := 0
 	for _, auth := range g.accounts(providers, model) {
+		if decisions && !auth.ServesDecisions(model) {
+			continue
+		}
 		usableAt, reason := judge(g.policy, auth, now)
 		if reason == "" {
 			continue
@@ -299,22 +355,29 @@ func (g *Gate) describeReserves() string {
 	return text
 }
 
-// noAccountError matches the selection errors that mean "no account left",
-// not a model cooldown or a scheduler plugin's own decision.
-func noAccountError(err error) bool {
+// noAccountCode returns the code of a selection error that means "no account
+// left" (auth_not_found, auth_unavailable, or the decisions selector's 404
+// model_not_found), and "" for anything else, including a model cooldown or
+// a scheduler plugin's own decision.
+func noAccountCode(err error) string {
 	if coreauth.IsExplicitSchedulerRejection(err) {
-		return false
+		return ""
 	}
 	var cooldown interface{ IsModelCooldown() bool }
 	if errors.As(err, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
-		return false
+		return ""
 	}
 	var authErr *coreauth.Error
 	if !errors.As(err, &authErr) || authErr == nil {
-		return false
+		return ""
 	}
-	code := strings.TrimSpace(authErr.Code)
-	return code == "auth_not_found" || code == "auth_unavailable"
+	switch code := strings.TrimSpace(authErr.Code); {
+	case code == "auth_not_found", code == "auth_unavailable":
+		return code
+	case code == "model_not_found" && authErr.HTTPStatus == http.StatusNotFound:
+		return code
+	}
+	return ""
 }
 
 func errorRetryAfter(err error) time.Duration {
@@ -342,6 +405,20 @@ type refusalDetail struct {
 	Retryable bool   `json:"retryable"`
 }
 
+// refusalError is a refusal's error value. Its text is the JSON body, so a
+// path that rebuilds the body from the error (the Responses WebSocket) keeps
+// the code. It reports itself as an explicit rejection, a deliberate local
+// decision like a scheduler plugin's, so the WebSocket sends it as an error
+// event instead of closing as if the upstream had dropped.
+type refusalError struct {
+	status int
+	body   []byte
+}
+
+func (e *refusalError) Error() string                      { return string(e.body) }
+func (e *refusalError) StatusCode() int                    { return e.status }
+func (e *refusalError) IsExplicitSchedulerRejection() bool { return true }
+
 // newRefusal builds a direct error response with the same body on every protocol.
 func newRefusal(status int, errType, code, message string, retryAfter time.Duration) *interfaces.ErrorMessage {
 	body, _ := json.Marshal(refusalBody{Error: refusalDetail{
@@ -354,7 +431,7 @@ func newRefusal(status int, errType, code, message string, retryAfter time.Durat
 	}
 	return &interfaces.ErrorMessage{
 		StatusCode:     status,
-		Error:          errors.New(message),
+		Error:          &refusalError{status: status, body: body},
 		DirectResponse: true,
 		Body:           body,
 		Headers:        headers,

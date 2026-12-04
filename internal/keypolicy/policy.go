@@ -152,14 +152,14 @@ func (p Policy) Validate() error {
 			if pattern == "" || strings.TrimSpace(pattern) != pattern {
 				return fmt.Errorf("models.allow entry %q must be non-empty without surrounding spaces", pattern)
 			}
-			if pattern == "*" {
-				return errors.New(`models.allow must not be a lone "*"; use models.mode "all" to allow every model`)
-			}
-			if strings.EqualFold(pattern, "auto") {
-				return errors.New(`models.allow must not contain "auto": it resolves to whichever model the registry lists first`)
-			}
 			if _, errMatch := path.Match(pattern, ""); errMatch != nil {
 				return fmt.Errorf("models.allow entry %q is not a valid pattern: %w", pattern, errMatch)
+			}
+			if matchesAuto, _ := path.Match(pattern, "auto"); matchesAuto || strings.EqualFold(pattern, "auto") {
+				return fmt.Errorf(`models.allow entry %q matches "auto", which resolves to whichever model the registry lists first`, pattern)
+			}
+			if catchAll, _ := path.Match(pattern, catchAllProbe); catchAll {
+				return fmt.Errorf(`models.allow entry %q matches any model name; use models.mode "all" to allow every model`, pattern)
 			}
 		}
 	default:
@@ -188,7 +188,8 @@ func (p Policy) Validate() error {
 
 // AllowsModel reports whether the policy allows the model name the client sent.
 // A thinking suffix such as "(high)" is ignored. Patterns use path.Match, whose
-// "*" never crosses "/", so a prefixed route must be listed itself.
+// "*" never crosses "/", so a prefixed route must be listed itself. An
+// allowlist never allows "auto", which resolves to a model after the check.
 func (p Policy) AllowsModel(requested string) bool {
 	if p.Models.Mode == ModelsAll {
 		return true
@@ -200,7 +201,7 @@ func (p Policy) AllowsModel(requested string) bool {
 	if parsed := thinking.ParseSuffix(name); parsed.ModelName != "" {
 		name = strings.TrimSpace(parsed.ModelName)
 	}
-	if name == "" {
+	if name == "" || strings.EqualFold(name, "auto") {
 		return false
 	}
 	for _, pattern := range p.Models.Allow {
@@ -212,3 +213,7 @@ func (p Policy) AllowsModel(requested string) bool {
 }
 
 func (p Policy) denyUnknown() bool { return p.UnknownQuota == UnknownDeny }
+
+// catchAllProbe is a name no narrow pattern matches; a pattern that matches
+// it allows (nearly) every model, like the refused lone "*".
+const catchAllProbe = "zz-any-model-0"

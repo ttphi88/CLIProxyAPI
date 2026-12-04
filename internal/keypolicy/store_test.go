@@ -140,3 +140,19 @@ func TestStorePutRefusesInvalidPolicy(t *testing.T) {
 		t.Fatal("Put accepted a lone * allowlist")
 	}
 }
+
+// TestDecodeDocumentRefusesTrailingContent: a concatenated or partly
+// overwritten file must not load as its first document (review r1, F14).
+func TestDecodeDocumentRefusesTrailingContent(t *testing.T) {
+	for _, tail := range []string{"\ntruncated data", emptyDocument, "}", `"x"`} {
+		if _, err := DecodeDocument([]byte(emptyDocument + tail)); err == nil {
+			t.Errorf("document followed by %q decoded without error", tail)
+		}
+		if _, err := OpenStore(writePolicyFile(t, emptyDocument+tail)).Document(); !errors.Is(err, ErrStoreBroken) {
+			t.Errorf("file with %q after the document: store not broken (%v)", tail, err)
+		}
+	}
+	if _, err := DecodeDocument([]byte(emptyDocument + "\n\t \n")); err != nil {
+		t.Fatalf("trailing whitespace refused: %v", err)
+	}
+}

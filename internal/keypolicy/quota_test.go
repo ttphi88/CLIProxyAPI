@@ -109,3 +109,32 @@ func TestReadWindowRejectedReadingCountsFifteenMinutes(t *testing.T) {
 		t.Fatalf("16-minute-old codex limit-reached reading = %+v, want unknown", got)
 	}
 }
+
+// TestReadingAtExactlyTheReserveBlocks: Claude reports utilization, so 0.70
+// is exactly 30% left and must count as "at the reserve" for a 30% reserve,
+// fresh or older than 15 minutes, until the window resets (review r1, F10).
+func TestReadingAtExactlyTheReserveBlocks(t *testing.T) {
+	reset := testNow.Add(time.Hour)
+	policy := Policy{Models: ModelRule{Mode: ModelsAll}, Reserves: []Reserve{{Window: WindowWeekly, MinLeftPercent: 30}}}
+	codex := func(observed time.Time) *coreauth.Auth {
+		return account("codex", observed, map[string]string{
+			"X-Codex-Primary-Used-Percent":   "70",
+			"X-Codex-Primary-Window-Minutes": "10080",
+			"X-Codex-Primary-Reset-At":       unix(reset),
+		})
+	}
+	for name, acct := range map[string]*coreauth.Auth{
+		"claude fresh":          account("claude", testNow.Add(-time.Minute), claudeSignals("0.70", "0.10", reset, reset)),
+		"claude 16 minutes old": account("claude", testNow.Add(-16*time.Minute), claudeSignals("0.70", "0.10", reset, reset)),
+		"codex fresh":           codex(testNow.Add(-time.Minute)),
+		"codex 16 minutes old":  codex(testNow.Add(-16 * time.Minute)),
+	} {
+		reading := ReadWindow(acct, WindowWeekly, 30, testNow)
+		if !reading.Known || reading.LeftPercent != 30 {
+			t.Errorf("%s: reading %+v, want known with exactly 30%% left", name, reading)
+		}
+		if _, reason := judge(policy, acct, testNow); reason != "below_reserve:weekly" {
+			t.Errorf("%s: judge reason %q, want below_reserve:weekly", name, reason)
+		}
+	}
+}
