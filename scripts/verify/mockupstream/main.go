@@ -2,6 +2,11 @@
 // It answers every POST to .../responses with a short completed event stream, or with
 // HTTP 400 when the body contains "verify-fail", and writes its port to the file named
 // by -port-file once it listens. Used by: scripts/custom-verify.sh (smoke).
+//
+// Each base URL path prefix is one fake account: /a/v1/... is account "a", /v1/...
+// is "default". POST /_mock/quota?account=a&used=85&reset_at=<unix> makes that
+// account's responses carry Codex weekly quota headers; GET /_mock/requests
+// returns how many upstream requests the mock has received.
 package main
 
 import (
@@ -15,9 +20,16 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 )
 
 const reply = "Hello from the verify mock upstream."
+
+var (
+	mu       sync.Mutex
+	quota    = map[string]http.Header{} // account -> quota headers its responses carry
+	requests int
+)
 
 func main() {
 	portFile := flag.String("port-file", "", "write the listening port to this file")
@@ -37,12 +49,28 @@ func main() {
 }
 
 func handle(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/_mock/quota":
+		setQuota(w, r)
+		return
+	case "/_mock/requests":
+		mu.Lock()
+		fmt.Fprint(w, requests)
+		mu.Unlock()
+		return
+	}
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"object":"list","data":[{"id":"mock","object":"model"}]}`)
 		return
 	}
 	body, _ := io.ReadAll(r.Body)
+	mu.Lock()
+	requests++
+	for key, values := range quota[account(r.URL.Path)] {
+		w.Header()[key] = values
+	}
+	mu.Unlock()
 	if bytes.Contains(body, []byte("verify-fail")) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -75,4 +103,26 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		data, _ := json.Marshal(ev)
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], data)
 	}
+}
+
+// account is the first path segment, or "default" for paths that start at /v1.
+func account(path string) string {
+	first, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	if first == "" || first == "v1" {
+		return "default"
+	}
+	return first
+}
+
+// setQuota stores the weekly Codex quota headers one account reports.
+func setQuota(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	h := http.Header{}
+	h.Set("X-Codex-Primary-Used-Percent", q.Get("used"))
+	h.Set("X-Codex-Primary-Window-Minutes", "10080")
+	h.Set("X-Codex-Primary-Reset-At", q.Get("reset_at"))
+	mu.Lock()
+	quota[q.Get("account")] = h
+	mu.Unlock()
+	io.WriteString(w, "ok")
 }
