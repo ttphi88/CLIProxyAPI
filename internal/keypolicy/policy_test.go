@@ -120,3 +120,27 @@ func TestSchemaFieldsPinned(t *testing.T) {
 		}
 	}
 }
+
+// TestAllowlistNeverMatchesAutoOrEveryModel: "auto" resolves to the registry's
+// first model only after the model check, and a pattern that matches any name
+// is the refused lone "*" in disguise (review r1, F5).
+func TestAllowlistNeverMatchesAutoOrEveryModel(t *testing.T) {
+	for _, pattern := range []string{"a*", "**", "?uto", "[a-z]*"} {
+		p := Policy{Models: ModelRule{Mode: ModelsAllowlist, Allow: []string{pattern}}}
+		if err := p.Validate(); err == nil {
+			t.Errorf("pattern %q passed validation, though it matches auto or every model", pattern)
+		}
+		for _, model := range []string{"auto", "auto(high)"} {
+			if p.AllowsModel(model) {
+				t.Errorf("pattern %q allows %q", pattern, model)
+			}
+		}
+	}
+	narrow := Policy{Models: ModelRule{Mode: ModelsAllowlist, Allow: []string{"claude-sonnet-*", "gpt-6.2-sol"}}}
+	if err := narrow.Validate(); err != nil {
+		t.Fatalf("narrow patterns refused: %v", err)
+	}
+	if !narrow.AllowsModel("claude-sonnet-5") || !narrow.AllowsModel("gpt-6.2-sol(high)") || narrow.AllowsModel("auto") {
+		t.Fatal("narrow patterns do not match as listed")
+	}
+}

@@ -530,6 +530,9 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 					return
 				}
 			}
+			if result == nil && refuseAnonymousForKeyPolicy(c) { // fork: client-key policy
+				return
+			}
 			middleware.CaptureAuthenticatedRequestBody(c)
 			if c.IsAborted() {
 				return
@@ -597,7 +600,7 @@ func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handl
 		reqCtx = coreusage.WithAccessProvider(reqCtx, provider)
 		reqCtx = coreusage.WithIsNativeKey(reqCtx, coreusage.IsNativeAccessProvider(provider))
 		c.Request = c.Request.WithContext(reqCtx)
-		if refuseRouteForKeyPolicy(c, principal) { // fork: client-key policy
+		if refuseRealtimeSecretForKeyPolicy(c, manager, authorization) { // fork: client-key policy
 			return
 		}
 		c.Set(codexlive.ClientSecretSessionContextKey, authorization.Session)
