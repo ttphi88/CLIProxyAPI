@@ -57,13 +57,13 @@ The feature is off unless `CPA_KEY_POLICY_FILE` names the policy file. Keys with
 | `GET /key-policies` | The document, each entry's `active` flag, `model_ids` and `status` (`ok` or `broken`). 404 when the feature is off. |
 | `PUT /key-policies` | Replace the whole document; accepted only while the store is broken. |
 | `PUT /key-policies/{hash\|default}` | `{"expected_revision":N,"policy":{...}}`. 400 invalid, 404 not a current key, 409 someone saved first. `0` creates. |
-| `DELETE /key-policies/{hash\|default}?expected_revision=N` | Clear a policy. |
+| `DELETE /key-policies/{hash\|default}?expected_revision=N` | Clear a policy. A hash that is a current client key keeps its entry: 409 `policy_in_use` (remove the key and its policy with `DELETE /key-policies/keys/{hash}`). The default and entries of hashes that are not keys are cleared; 409 when someone saved first. |
 | `GET /key-policies/{hash\|default}/accounts` | Which accounts the policy allows now, with readings and reasons. |
-| `POST /key-policies/keys` | `{"key":"...","policy":{...}}`: writes the policy, then adds the key. |
+| `POST /key-policies/keys` | `{"key":"...","policy":{...}}`: writes the policy, then adds the key. Without `policy` the key follows the default: an inert entry left under its hash is removed and `entry` is null. |
 | `POST /key-policies/keys/{hash}/rotate` | `{"new_key":"..."}`: gives the new key the old key's policy, swaps the key, then drops the old entry. |
 | `DELETE /key-policies/keys/{hash}` | Removes the key, then its policy. |
 
-Request bodies refuse unknown fields and anything after the JSON value. Key-list entries match the way the access provider authenticates them, trimmed: rotate replaces every entry that matches the old key and delete removes every one. Key changes go through the management handler's lock and config writer (`internal/api/handlers/management/key_policy_keys.go`) and are applied before the route answers. A policy write for a key and the cleanup of the old entry after a rotate or delete run under the same lock, and the cleanup keeps the entry when the key was created again meanwhile. A crash between the two writes leaves only an inert entry for a hash that is not a key. Keys added through the old `/api-keys` routes or a hand edit get the `default` policy.
+Request bodies refuse unknown fields and anything after the JSON value. Key-list entries match the way the access provider authenticates them, trimmed: rotate replaces every entry that matches the old key and delete removes every one. Key changes go through the management handler's lock and config writer (`internal/api/handlers/management/key_policy_keys.go`) and are applied before the route answers. A policy write or policy delete for a key and the cleanup of the old entry after a rotate or delete run under the same lock, and the cleanup keeps the entry when the key was created again meanwhile. A crash between the two writes leaves only an inert entry for a hash that is not a key. Keys added through the old `/api-keys` routes or a hand edit get the `default` policy.
 
 ## Call sites
 
