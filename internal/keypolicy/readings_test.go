@@ -247,3 +247,51 @@ func TestReadingsRunSavesOnIntervalAndAtStop(t *testing.T) {
 		t.Fatalf("after the context ended: saved = %+v, want claude-a", saved)
 	}
 }
+
+// A saved reading dated in the future (the clock stepped back across a
+// restart, or a hand edit) counts as absent: it neither overrides a newer
+// live reading nor stands in for a missing one, and Save drops it (review r1, F1).
+func TestReadingsFutureSavedReadingCountsAsAbsent(t *testing.T) {
+	now := time.Now().UTC()
+	reset := now.Add(40 * time.Hour)
+	policyPath := writePolicyFile(t, emptyDocument)
+	future := account("claude", now.Add(10*time.Minute), claudeSignals("0.50", "0", reset, now.Add(time.Hour)))
+	future.ID = "claude-a"
+	if err := OpenReadings(policyPath).Save([]*coreauth.Auth{future}); err != nil {
+		t.Fatal(err)
+	}
+	readings := OpenReadings(policyPath)
+	if quota := readings.Quota(restarted(future)); !quota.ObservedAt.IsZero() {
+		t.Fatalf("Quota without a live snapshot = %+v, want none: the saved reading is dated 10 minutes ahead", quota)
+	}
+	live := account("claude", now, claudeSignals("0.95", "0", reset, now.Add(time.Hour)))
+	live.ID = future.ID
+	for i := 0; i < 2; i++ {
+		if err := readings.Save([]*coreauth.Auth{live}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := ReadWindow("claude", readings.Quota(live), WindowWeekly, 20, now); !r.Known || r.LeftPercent != 5 {
+		t.Fatalf("the reserve rule sees %+v; the newer live reading says 5%% left", r)
+	}
+	if saved := readSavedFile(t, policyPath)[live.ID]; !saved.ObservedAt.Equal(now) {
+		t.Fatalf("saved = %+v, want the live reading observed at %s", saved, now)
+	}
+}
+
+// The zero value of Readings holds nothing and never panics (review r1, F3).
+func TestReadingsZeroValueIsEmpty(t *testing.T) {
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("zero-value Readings panicked: %v", p)
+		}
+	}()
+	var readings Readings
+	live, _ := lowAccount("claude-a")
+	if quota := readings.Quota(live); !quota.ObservedAt.Equal(live.Quota.ObservedAt) {
+		t.Fatalf("Quota = %+v, want the live snapshot", quota)
+	}
+	if err := readings.Save(nil); err != nil {
+		t.Fatalf("Save(nil) = %v, want nil: nothing to write", err)
+	}
+}
