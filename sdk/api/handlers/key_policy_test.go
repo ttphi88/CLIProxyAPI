@@ -103,7 +103,7 @@ func newKeyPolicyHandler(t *testing.T, leftPercent int) (*BaseAPIHandler, *keyPo
 		t.Fatal(err)
 	}
 	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	handler.KeyPolicy = keypolicy.NewEnforcer(store)
+	handler.KeyPolicy = keypolicy.NewEnforcer(store, nil)
 	return handler, executor, reset
 }
 
@@ -425,7 +425,7 @@ func TestKeyPolicyBootstrapRetryKeepsTheOriginal5xx(t *testing.T) {
 	cfg := &sdkconfig.SDKConfig{}
 	cfg.Streaming.BootstrapRetries = 1
 	handler := NewBaseAPIHandlers(cfg, manager)
-	handler.KeyPolicy = keypolicy.NewEnforcer(store)
+	handler.KeyPolicy = keypolicy.NewEnforcer(store, nil)
 
 	data, _, errs := handler.ExecuteStreamWithAuthManager(coreusage.WithAPIKey(context.Background(), keyPolicyGuest), "openai", keyPolicyModel, []byte(`{"model":"`+keyPolicyModel+`"}`), "")
 	if data != nil {

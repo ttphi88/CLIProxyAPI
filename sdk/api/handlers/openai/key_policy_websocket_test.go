@@ -57,7 +57,7 @@ func TestResponsesWebsocketSendsKeyPolicyRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	base.KeyPolicy = keypolicy.NewEnforcer(store)
+	base.KeyPolicy = keypolicy.NewEnforcer(store, nil)
 	h := NewOpenAIResponsesAPIHandler(base)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {

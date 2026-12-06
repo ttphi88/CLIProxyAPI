@@ -18,7 +18,8 @@ type AccountView struct {
 
 // Explain judges every account against the policy with the same rule as Gate.
 // Account labels and IDs are for the operator; never show this to guests.
-func Explain(policy Policy, auths []*coreauth.Auth, now time.Time) []AccountView {
+// readings may be nil; then only live snapshots count.
+func Explain(policy Policy, auths []*coreauth.Auth, readings *Readings, now time.Time) []AccountView {
 	minLeft := make(map[Window]int, len(policy.Reserves))
 	for _, r := range policy.Reserves {
 		minLeft[r.Window] = r.MinLeftPercent
@@ -28,10 +29,11 @@ func Explain(policy Policy, auths []*coreauth.Auth, now time.Time) []AccountView
 		if auth == nil {
 			continue
 		}
-		_, reason := judge(policy, auth, now)
+		quota := readings.Quota(auth)
+		_, reason := judge(policy, auth.Provider, quota, now)
 		view := AccountView{AuthID: auth.ID, Label: auth.Label, Provider: auth.Provider, Allowed: reason == "", Reason: reason, Windows: map[Window]Reading{}}
 		for _, w := range []Window{WindowWeekly, WindowFiveHour} {
-			view.Windows[w] = ReadWindow(auth, w, minLeft[w], now)
+			view.Windows[w] = ReadWindow(auth.Provider, quota, w, minLeft[w], now)
 		}
 		views = append(views, view)
 	}

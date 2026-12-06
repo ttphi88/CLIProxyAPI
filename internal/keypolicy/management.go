@@ -80,6 +80,7 @@ type ManagementAPI struct {
 	Keys     KeyList
 	Accounts func() []*coreauth.Auth
 	ModelIDs func() []string
+	Readings *Readings // saved quota readings for the accounts view; may be nil
 }
 
 var (
@@ -234,7 +235,7 @@ func (a *ManagementAPI) accounts(c *gin.Context) {
 	if a.Accounts != nil {
 		auths = a.Accounts()
 	}
-	c.JSON(http.StatusOK, gin.H{"accounts": Explain(policy, auths, time.Now())})
+	c.JSON(http.StatusOK, gin.H{"accounts": Explain(policy, auths, a.Readings, time.Now())})
 }
 
 func (a *ManagementAPI) createKey(c *gin.Context) {

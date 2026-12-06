@@ -67,7 +67,7 @@ func gateFor(t *testing.T, manager *coreauth.Manager, key string, reservePercent
 	if _, err := store.Put(keypolicy.PolicyID{Hash: keypolicy.HashKey(key)}, policy, 0); err != nil {
 		t.Fatal(err)
 	}
-	gate, refusal := keypolicy.NewEnforcer(store).Admit(key, model, nil, manager.AccountsForModel)
+	gate, refusal := keypolicy.NewEnforcer(store, nil).Admit(key, model, nil, manager.AccountsForModel)
 	if refusal != nil || gate == nil {
 		t.Fatalf("Admit = %v, %+v; want a gate", gate, refusal)
 	}

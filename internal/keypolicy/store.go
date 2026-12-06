@@ -57,6 +57,11 @@ func OpenStore(path string) *Store {
 	return s
 }
 
+// Path returns the policy file's path.
+func (s *Store) Path() string {
+	return s.path
+}
+
 // OpenStoreFromEnv opens the file named by CPA_KEY_POLICY_FILE, or returns nil
 // when the variable is unset, which turns the whole feature off.
 func OpenStoreFromEnv() *Store {
