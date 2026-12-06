@@ -8,8 +8,8 @@
 #          with reqlog: bodies rebuild byte for byte, keys are masked, a failed
 #          request keeps the upstream error. Then start a second proxy with
 #          CPA_KEY_POLICY_FILE set and check client-key policies: model lists,
-#          quota reserves, route refusals, key lifecycle and a missing policy
-#          file. No accounts or network needed.
+#          quota reserves (also across a restart), route refusals, key lifecycle
+#          and a missing policy file. No accounts or network needed.
 #
 # Prints one PASS or FAIL line per check and ends with "RESULT: PASS" or
 # "RESULT: FAIL" and the evidence folder; exit code 0 means every check passed.
@@ -363,6 +363,28 @@ EOF
   expect "kp-model-x's Retry-After still comes from account a only" kp_reserve_refused x4 kp-model-x "$reset_a"
   expect "kp-model-y's Retry-After comes from account b" kp_reserve_refused y3 kp-model-y "$reset_b"
 
+  # 4b. A restart keeps the last readings. The proxy stops on SIGTERM, which
+  # saves them to quota-readings.json next to the policy file, and starts
+  # again; account a then serves no request, so only the saved reading can
+  # keep the reserve key off it.
+  KP_A_ID='' KP_A_OBSERVED=''
+  expect "before the restart, the reserve key's accounts view shows account a's weekly reading at 15% left" kp_find_account_a
+  before=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  kp_stop
+  if ! kp_start; then
+    echo "FAIL smoke: key-policy proxy restarts after SIGTERM (see $SHOW/run/kp/cpa.log)"
+    failures=$((failures + 1))
+    return
+  fi
+  expect "after the restart, the 20%-reserve key gets 429 key_reserve_exhausted with Retry-After at account a's weekly reset" \
+    kp_reserve_refused x5 kp-model-x "$reset_a"
+  expect "after the restart, the accounts view shows account a's weekly reading known at 15% left with its pre-restart observed_at" \
+    kp_restored_reading
+  expect "quota-readings.json exists next to the policy file with mode 0600" \
+    test -n "$(find "$KP_DIR/quota-readings.json" -maxdepth 0 -type f -perm 600 2>/dev/null)"
+  after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  expect "the mock upstream received no request after the restart (count $before before, $after after)" test "$before" = "$after"
+
   # 5. Non-model routes are refused.
   expect "a key with a policy gets 403 route_not_allowed on /v1/images/generations" kp_route_refused
 
@@ -438,6 +460,40 @@ kp_reserve_refused() {
   want=$(($3 - $(date +%s)))
   echo "kp_reserve_refused $1: Retry-After $ra, want about $want"
   [[ -n $ra ]] && ((ra >= want - 30 && ra <= want + 30))
+}
+
+# kp_accounts <name>: GET the reserve key's accounts view and write it to
+# kp-accounts-<name>.txt with one account per line.
+kp_accounts() {
+  local code
+  code=$(kp_mgmt GET "/key-policies/$(sha256_hex "$KP_RESERVE")/accounts")
+  echo "kp_accounts $1: $code $(cat "$OUT/kp-mgmt.out")"
+  [[ $code == 200 ]] || return 1
+  awk '{gsub(/\{"auth_id"/, "\n&"); print}' "$OUT/kp-mgmt.out" >"$OUT/kp-accounts-$1.txt"
+}
+
+# kp_find_account_a sets KP_A_ID and KP_A_OBSERVED from the account whose
+# weekly reading is 15% left (account a; account b has 10% left).
+kp_find_account_a() {
+  local line
+  kp_accounts before || return 1
+  line=$(grep '"weekly":{"known":true,"left_percent":15,' "$OUT/kp-accounts-before.txt") || return 1
+  KP_A_ID=$(sed 's/^{"auth_id":"\([^"]*\)".*/\1/' <<<"$line")
+  KP_A_OBSERVED=$(grep -o '"weekly":{[^}]*}' <<<"$line" | grep -o '"observed_at":"[^"]*"')
+  echo "account a: $KP_A_ID, weekly $KP_A_OBSERVED"
+  [[ -n $KP_A_ID && -n $KP_A_OBSERVED ]]
+}
+
+# kp_restored_reading: account a's weekly reading is known at 15% left and
+# carries the observed_at it had before the restart.
+kp_restored_reading() {
+  local line weekly
+  [[ -n $KP_A_ID && -n $KP_A_OBSERVED ]] || return 1
+  kp_accounts after || return 1
+  line=$(grep -F "{\"auth_id\":\"$KP_A_ID\"," "$OUT/kp-accounts-after.txt") || return 1
+  weekly=$(grep -o '"weekly":{[^}]*}' <<<"$line")
+  echo "account a after the restart: $weekly (want $KP_A_OBSERVED)"
+  grep -q '"known":true,"left_percent":15,' <<<"$weekly" && grep -qF "$KP_A_OBSERVED" <<<"$weekly"
 }
 
 kp_route_refused() {
