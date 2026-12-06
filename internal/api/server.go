@@ -122,7 +122,9 @@ type Server struct {
 	exampleAPIKeySafeModeEnabled bool
 	exampleAPIKeySafeModeActive  atomic.Bool
 
-	keyPolicyStore *keypolicy.Store // fork: client-key policy; nil when CPA_KEY_POLICY_FILE is unset
+	keyPolicyStore    *keypolicy.Store    // fork: client-key policy; nil when CPA_KEY_POLICY_FILE is unset
+	keyPolicyReadings *keypolicy.Readings // fork: client-key policy; saved quota readings
+	stopKeyPolicyRun  func()              // fork: client-key policy; stops the readings saver
 }
 
 // NewServer creates and initializes a new API server instance.
@@ -459,6 +461,7 @@ func (s *Server) Start() error {
 //   - error: An error if the server fails to stop
 func (s *Server) Stop(ctx context.Context) error {
 	log.Debug("Stopping API server...")
+	defer s.stopKeyPolicy() // fork: client-key policy
 
 	if s.keepAliveEnabled {
 		select {

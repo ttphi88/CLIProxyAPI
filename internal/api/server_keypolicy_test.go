@@ -4,6 +4,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,12 +12,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keypolicy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
@@ -403,5 +406,25 @@ func TestKeyPolicyRealtimeSecretNeedsALiveIssuer(t *testing.T) {
 	}
 	if rec := serve(s, http.MethodPost, "/v1/realtime/calls", created.Value, "{}"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("secret whose issuer is no longer a key = %d %s, want 401", rec.Code, rec.Body.String())
+	}
+}
+
+// TestKeyPolicyStopSavesQuotaReadings: Stop ends the readings saver with a
+// final save, so a restart finds the accounts' last quota readings.
+func TestKeyPolicyStopSavesQuotaReadings(t *testing.T) {
+	s, path := newKeyPolicyServer(t, `{"schema":1,"keys":{}}`)
+	observed := time.Now().Add(-time.Minute).UTC()
+	account := &coreauth.Auth{ID: "claude-kp", Provider: "claude", Quota: coreauth.QuotaState{
+		ObservedAt: observed, Signals: map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "0.85"},
+	}}
+	if _, err := s.handlers.AuthManager.Register(context.Background(), account); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	restarted := keypolicy.OpenReadings(path)
+	if quota := restarted.Quota(&coreauth.Auth{ID: account.ID, Provider: "claude"}); !quota.ObservedAt.Equal(observed) {
+		t.Fatalf("after Stop: saved quota = %+v, want the reading observed at %s", quota, observed)
 	}
 }
