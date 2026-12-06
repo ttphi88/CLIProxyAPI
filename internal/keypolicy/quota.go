@@ -39,22 +39,19 @@ type rawWindow struct {
 	rejected bool
 }
 
-// ReadWindow reads the window from the quota snapshot CPA already keeps for the
-// account (Auth.Quota.Signals). It never calls a provider. minLeft is the
-// reserve the reading is judged against, because readings at or below it age
-// differently from readings above it.
-func ReadWindow(auth *coreauth.Auth, w Window, minLeft int, now time.Time) Reading {
-	if auth == nil {
-		return Reading{Reason: reasonNoData}
-	}
-	observed := auth.Quota.ObservedAt
+// ReadWindow reads the window from an account's quota snapshot, the one CPA
+// keeps in Auth.Quota or the saved one (Readings.Quota). It never calls a
+// provider. minLeft is the reserve the reading is judged against, because
+// readings at or below it age differently from readings above it.
+func ReadWindow(provider string, quota coreauth.QuotaState, w Window, minLeft int, now time.Time) Reading {
+	observed := quota.ObservedAt
 	var raw rawWindow
 	var ok bool
-	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
+	switch normalizedProvider(provider) {
 	case "claude":
-		raw, ok = claudeWindow(auth.Quota.Signals, w)
+		raw, ok = claudeWindow(quota.Signals, w)
 	case "codex":
-		raw, ok = codexWindow(auth.Quota.Signals, w, observed)
+		raw, ok = codexWindow(quota.Signals, w, observed)
 	default:
 		return Reading{Reason: reasonUnsupported}
 	}
@@ -124,6 +121,10 @@ func codexWindow(signals map[string]string, w Window, observed time.Time) (rawWi
 		return raw, true
 	}
 	return rawWindow{}, false
+}
+
+func normalizedProvider(provider string) string {
+	return strings.ToLower(strings.TrimSpace(provider))
 }
 
 func parseFloat(raw string) (float64, bool) {

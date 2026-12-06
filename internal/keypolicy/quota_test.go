@@ -15,6 +15,11 @@ func account(provider string, observed time.Time, signals map[string]string) *co
 	return &coreauth.Auth{ID: provider + "-acct", Provider: provider, Quota: coreauth.QuotaState{ObservedAt: observed, Signals: signals}}
 }
 
+// readAccount reads a window from the account's live snapshot at testNow.
+func readAccount(a *coreauth.Auth, w Window, minLeft int) Reading {
+	return ReadWindow(a.Provider, a.Quota, w, minLeft, testNow)
+}
+
 func unix(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
 
 func claudeSignals(util7d, util5h string, reset7d, reset5h time.Time) map[string]string {
@@ -33,12 +38,12 @@ func TestReadWindowClaude(t *testing.T) {
 	reset5h := testNow.Add(2 * time.Hour)
 	acct := account("claude", testNow.Add(-time.Minute), claudeSignals("0.85", "0.30", reset7d, reset5h))
 
-	weekly := ReadWindow(acct, WindowWeekly, 20, testNow)
+	weekly := ReadWindow(acct.Provider, acct.Quota, WindowWeekly, 20, testNow)
 	// 100 * (1 - 0.85) = 15 percent left.
 	if !weekly.Known || math.Abs(weekly.LeftPercent-15) > 1e-9 || !weekly.ResetAt.Equal(reset7d) {
 		t.Fatalf("weekly = %+v, want known 15%% left resetting at %s", weekly, reset7d)
 	}
-	fiveHour := ReadWindow(acct, WindowFiveHour, 20, testNow)
+	fiveHour := ReadWindow(acct.Provider, acct.Quota, WindowFiveHour, 20, testNow)
 	if !fiveHour.Known || math.Abs(fiveHour.LeftPercent-70) > 1e-9 || !fiveHour.ResetAt.Equal(reset5h) {
 		t.Fatalf("five-hour = %+v, want known 70%% left resetting at %s", fiveHour, reset5h)
 	}
@@ -57,11 +62,11 @@ func TestReadWindowCodexPicksTheSetByWindowMinutes(t *testing.T) {
 		"X-Codex-Secondary-Reset-At":            unix(weeklyReset),
 		"X-Codex-Secondary-Reset-After-Seconds": "1",
 	})
-	weekly := ReadWindow(acct, WindowWeekly, 20, testNow)
+	weekly := ReadWindow(acct.Provider, acct.Quota, WindowWeekly, 20, testNow)
 	if !weekly.Known || weekly.LeftPercent != 15 || !weekly.ResetAt.Equal(weeklyReset) {
 		t.Fatalf("weekly = %+v, want 15%% left resetting at %s (Reset-At wins over Reset-After-Seconds)", weekly, weeklyReset)
 	}
-	fiveHour := ReadWindow(acct, WindowFiveHour, 20, testNow)
+	fiveHour := ReadWindow(acct.Provider, acct.Quota, WindowFiveHour, 20, testNow)
 	wantReset := observed.Add(time.Hour)
 	if !fiveHour.Known || fiveHour.LeftPercent != 60 || !fiveHour.ResetAt.Equal(wantReset) {
 		t.Fatalf("five-hour = %+v, want 60%% left resetting at observed+1h = %s", fiveHour, wantReset)
@@ -86,7 +91,7 @@ func TestReadWindowAging(t *testing.T) {
 		{"api-key upstream", account("openai-compatibility", testNow, claudeSignals("0.95", "0", future, future)), 20, false, reasonUnsupported},
 		{"codex without a weekly set", account("codex", testNow, map[string]string{"X-Codex-Primary-Used-Percent": "99", "X-Codex-Primary-Window-Minutes": "300"}), 20, false, reasonNoData},
 	} {
-		got := ReadWindow(tc.acct, WindowWeekly, tc.minLeft, testNow)
+		got := ReadWindow(tc.acct.Provider, tc.acct.Quota, WindowWeekly, tc.minLeft, testNow)
 		if got.Known != tc.wantKnown || got.Reason != tc.wantReason {
 			t.Errorf("%s: ReadWindow = %+v, want known=%v reason=%q", tc.name, got, tc.wantKnown, tc.wantReason)
 		}
@@ -97,15 +102,15 @@ func TestReadWindowRejectedReadingCountsFifteenMinutes(t *testing.T) {
 	future := testNow.Add(21 * time.Hour)
 	signals := claudeSignals("1.0", "0", future, future)
 	signals["Anthropic-Ratelimit-Unified-7d-Status"] = "rejected"
-	if got := ReadWindow(account("claude", testNow.Add(-10*time.Minute), signals), WindowWeekly, 20, testNow); !got.Known || got.LeftPercent != 0 {
+	if got := readAccount(account("claude", testNow.Add(-10*time.Minute), signals), WindowWeekly, 20); !got.Known || got.LeftPercent != 0 {
 		t.Fatalf("10-minute-old rejected reading = %+v, want known with 0%% left", got)
 	}
-	got := ReadWindow(account("claude", testNow.Add(-16*time.Minute), signals), WindowWeekly, 20, testNow)
+	got := readAccount(account("claude", testNow.Add(-16*time.Minute), signals), WindowWeekly, 20)
 	if got.Known || got.Reason != reasonRejected {
 		t.Fatalf("16-minute-old rejected reading = %+v, want unknown (%s), not trusted until the reset 21 hours away", got, reasonRejected)
 	}
 	codex := map[string]string{"X-Codex-Primary-Used-Percent": "100", "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Reset-At": unix(future), "X-Codex-Limit-Reached": "true"}
-	if got := ReadWindow(account("codex", testNow.Add(-16*time.Minute), codex), WindowWeekly, 20, testNow); got.Known {
+	if got := readAccount(account("codex", testNow.Add(-16*time.Minute), codex), WindowWeekly, 20); got.Known {
 		t.Fatalf("16-minute-old codex limit-reached reading = %+v, want unknown", got)
 	}
 }
@@ -129,11 +134,11 @@ func TestReadingAtExactlyTheReserveBlocks(t *testing.T) {
 		"codex fresh":           codex(testNow.Add(-time.Minute)),
 		"codex 16 minutes old":  codex(testNow.Add(-16 * time.Minute)),
 	} {
-		reading := ReadWindow(acct, WindowWeekly, 30, testNow)
+		reading := ReadWindow(acct.Provider, acct.Quota, WindowWeekly, 30, testNow)
 		if !reading.Known || reading.LeftPercent != 30 {
 			t.Errorf("%s: reading %+v, want known with exactly 30%% left", name, reading)
 		}
-		if _, reason := judge(policy, acct, testNow); reason != "below_reserve:weekly" {
+		if _, reason := judge(policy, acct.Provider, acct.Quota, testNow); reason != "below_reserve:weekly" {
 			t.Errorf("%s: judge reason %q, want below_reserve:weekly", name, reason)
 		}
 	}

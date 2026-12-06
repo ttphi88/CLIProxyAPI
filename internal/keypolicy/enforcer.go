@@ -44,16 +44,18 @@ type AccountLister func(providers []string, model string) []*coreauth.Auth
 
 // Enforcer applies the stored policies to requests. A nil Enforcer enforces nothing.
 type Enforcer struct {
-	store *Store
-	now   func() time.Time
+	store    *Store
+	readings *Readings
+	now      func() time.Time
 }
 
 // NewEnforcer returns nil for a nil store, which turns enforcement off.
-func NewEnforcer(store *Store) *Enforcer {
+// readings may be nil; the reserve rule then sees only live snapshots.
+func NewEnforcer(store *Store, readings *Readings) *Enforcer {
 	if store == nil {
 		return nil
 	}
-	return &Enforcer{store: store, now: time.Now}
+	return &Enforcer{store: store, readings: readings, now: time.Now}
 }
 
 // policyFor returns the policy for a client key. A request without a key (no
@@ -90,7 +92,7 @@ func (e *Enforcer) Admit(apiKey, requestedModel string, body []byte, accounts Ac
 	if len(policy.Reserves) == 0 {
 		return nil, nil
 	}
-	return &Gate{policy: policy, now: e.now, accounts: accounts}, nil
+	return &Gate{policy: policy, readings: e.readings, now: e.now, accounts: accounts}, nil
 }
 
 // repeatsModelField reports whether a JSON object body has more than one
@@ -233,6 +235,7 @@ func setOrNull(doc *ojson.Doc, field string, ids []string, index int) {
 // immutable after Admit.
 type Gate struct {
 	policy   Policy
+	readings *Readings
 	now      func() time.Time
 	accounts AccountLister
 }
@@ -244,7 +247,7 @@ func (g *Gate) AllowAccount(auth *coreauth.Auth) bool {
 	if g == nil {
 		return true
 	}
-	_, reason := judge(g.policy, auth, g.now())
+	_, reason := judge(g.policy, auth.Provider, g.readings.Quota(auth), g.now())
 	return reason == ""
 }
 
@@ -253,10 +256,10 @@ func (g *Gate) AllowAccount(auth *coreauth.Auth) bool {
 // "unknown_quota_denied:<window>" for the first window that blocks it.
 // usableAt is when every blocking window has reset, zero when a blocking
 // window has no reset time.
-func judge(policy Policy, auth *coreauth.Auth, now time.Time) (usableAt time.Time, reason string) {
+func judge(policy Policy, provider string, quota coreauth.QuotaState, now time.Time) (usableAt time.Time, reason string) {
 	noResetTime := false
 	for _, r := range policy.Reserves {
-		reading := ReadWindow(auth, r.Window, r.MinLeftPercent, now)
+		reading := ReadWindow(provider, quota, r.Window, r.MinLeftPercent, now)
 		var why string
 		switch {
 		case !reading.Known && policy.denyUnknown():
@@ -299,7 +302,7 @@ func (g *Gate) Refusal(err error, format sdktranslator.Format, providers []strin
 		if format == sdktranslator.FormatOpenAIDecisions && !auth.ServesDecisions(model) {
 			continue
 		}
-		usableAt, reason := judge(g.policy, auth, now)
+		usableAt, reason := judge(g.policy, auth.Provider, g.readings.Quota(auth), now)
 		if reason == "" {
 			continue
 		}

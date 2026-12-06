@@ -26,7 +26,7 @@ func newTestEnforcer(t *testing.T, policy Policy) *Enforcer {
 	if _, err := store.Put(PolicyID{Hash: HashKey(guestKey)}, policy, 0); err != nil {
 		t.Fatal(err)
 	}
-	e := NewEnforcer(store)
+	e := NewEnforcer(store, nil)
 	e.now = func() time.Time { return testNow }
 	return e
 }
@@ -60,8 +60,8 @@ func TestNilEnforcerEnforcesNothing(t *testing.T) {
 	if e.AdmitRoute(guestKey, "/v1/images/generations") != nil {
 		t.Fatal("nil enforcer refused a route")
 	}
-	if NewEnforcer(nil) != nil {
-		t.Fatal("NewEnforcer(nil) must be nil")
+	if NewEnforcer(nil, nil) != nil {
+		t.Fatal("NewEnforcer(nil, nil) must be nil")
 	}
 }
 
@@ -107,7 +107,7 @@ func TestAdmitRoute(t *testing.T) {
 }
 
 func TestBrokenStoreRefusesEveryKey(t *testing.T) {
-	e := NewEnforcer(OpenStore(writePolicyFile(t, "")))
+	e := NewEnforcer(OpenStore(writePolicyFile(t, "")), nil)
 	for _, refusal := range []*interfaces.ErrorMessage{
 		e.AdmitRoute(ownerKey, "/v1/chat/completions"),
 		func() *interfaces.ErrorMessage { _, r := e.Admit(ownerKey, "m", nil, nil); return r }(),
