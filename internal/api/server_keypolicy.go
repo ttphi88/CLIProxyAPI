@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
@@ -18,21 +19,39 @@ import (
 
 const keyPolicyEnforcerContextKey = "keypolicy.enforcer"
 
-// setupKeyPolicy opens the policy file named by CPA_KEY_POLICY_FILE, gives the
-// execution handlers its enforcer and makes the enforcer available to the auth
-// middlewares of every route. Without the variable it does nothing.
+// setupKeyPolicy opens the policy file named by CPA_KEY_POLICY_FILE and the
+// saved quota readings next to it, gives the execution handlers its enforcer
+// and makes the enforcer available to the auth middlewares of every route. It
+// starts the saver that keeps the accounts' quota readings across restarts;
+// Stop ends it with a final save. Without the variable it does nothing.
 func (s *Server) setupKeyPolicy() {
 	store := keypolicy.OpenStoreFromEnv()
-	enforcer := keypolicy.NewEnforcer(store)
-	if enforcer == nil {
+	if store == nil {
 		return
 	}
+	readings := keypolicy.OpenReadings(store.Path())
+	enforcer := keypolicy.NewEnforcer(store, readings)
+	if manager := s.handlers.AuthManager; manager != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); readings.Run(ctx, manager.List, time.Minute) }()
+		s.stopKeyPolicyRun = func() { cancel(); <-done }
+	}
 	s.keyPolicyStore = store
+	s.keyPolicyReadings = readings
 	s.handlers.KeyPolicy = enforcer
 	s.engine.Use(func(c *gin.Context) {
 		c.Set(keyPolicyEnforcerContextKey, enforcer)
 		c.Next()
 	})
+}
+
+// stopKeyPolicy stops the quota readings saver after its final save. It is
+// safe to call more than once.
+func (s *Server) stopKeyPolicy() {
+	if s.stopKeyPolicyRun != nil {
+		s.stopKeyPolicyRun()
+	}
 }
 
 func enforcerFrom(c *gin.Context) *keypolicy.Enforcer {
@@ -129,6 +148,7 @@ func (s *Server) registerKeyPolicyRoutes(group *gin.RouterGroup) {
 		Store:    s.keyPolicyStore,
 		Keys:     s.mgmt,
 		ModelIDs: registryModelIDs,
+		Readings: s.keyPolicyReadings,
 	}
 	if manager := s.handlers.AuthManager; manager != nil {
 		api.Accounts = manager.List

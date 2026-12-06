@@ -37,7 +37,7 @@ The feature is off unless `CPA_KEY_POLICY_FILE` names the policy file. Keys with
 
 ## Quota rule
 
-`ReadWindow` reads the snapshot CPA already keeps in `Auth.Quota.Signals` and never calls a provider.
+`ReadWindow` reads an account's quota snapshot, the newer of the one CPA keeps in `Auth.Quota.Signals` and the saved one (see Saved quota readings), and never calls a provider.
 
 | Provider | Weekly | Five-hour | Left |
 |---|---|---|---|
@@ -49,6 +49,25 @@ The feature is off unless `CPA_KEY_POLICY_FILE` names the policy file. Keys with
 - A reading from a rejected response (`Status: rejected`, `X-Codex-Limit-Reached: true`) counts for 15 minutes only.
 - No data, an unsupported provider or a passed reset is unknown, which follows `unknown_quota` (`allow` by default).
 - An account is allowed only when every reserve window has strictly more left than its `min_left_percent`. Left percentages are rounded to six decimals, so Claude's `0.70` utilization is exactly 30% left.
+
+## Saved quota readings
+
+CPA keeps `Auth.Quota` in memory only, so after a restart every account would read as unknown until it serves a request. `Readings` keeps each Claude and Codex account's last snapshot in `quota-readings.json`, next to the policy file:
+
+```json
+{
+  "<auth id>": {
+    "provider": "codex",
+    "observed_at": "2026-12-06T22:21:27.936344+07:00",
+    "signals": { "X-Codex-Primary-Used-Percent": "85", "X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Reset-At": "1796829687" }
+  }
+}
+```
+
+- The server saves every minute and once more in `Stop`. Each listed account keeps the newer of its live and saved snapshot; accounts CPA no longer lists are dropped. The file is written only when it changes, through a temp file, fsync and rename, with mode 0600.
+- The gate, the refusal and the accounts view use the newer of the live and the saved snapshot. A saved snapshot of another provider is ignored. The quota rule above applies to it unchanged, so a saved reading above the reserve is stale after 15 minutes, and one at or below it counts until its reset.
+- A missing or corrupt file starts empty with a warning; the next save replaces it. It never affects the policy store.
+- CPA's own `Auth.Quota`, the scheduler and the management auth-files view never see saved readings.
 
 ## Management API (`/v0/management`, management key required)
 
@@ -70,7 +89,7 @@ Request bodies refuse unknown fields and anything after the JSON value. Key-list
 | File | Hook |
 |---|---|
 | `internal/api/server_middleware.go` | route guard after a key authenticates; 401 when no key authenticated; on the realtime client-secret branch the issuing key must still be a key, then its route guard applies |
-| `internal/api/server.go`, `server_management.go` | open the store, register the management routes |
+| `internal/api/server.go`, `server_management.go` | open the store and the saved readings, start their saver, register the management routes; `Stop` ends the saver with a final save |
 | `sdk/api/handlers/handlers_execution.go`, `handlers_stream.go` | model check and account gate first; 429 at the "no account" error sites |
 | `sdk/api/handlers/handlers_interceptors.go`, `gemini/gemini_handlers.go` | hide models in lists and details |
 | `sdk/api/handlers/openai/openai_responses_websocket.go` | keys with a policy skip the Codex duplex path, whose follow-up `response.create` frames start responses without an account pick |
@@ -83,5 +102,9 @@ Request bodies refuse unknown fields and anything after the JSON value. Key-list
 - Duplex is decided when the WebSocket connects: a policy added to a key mid-connection applies from its next connection.
 - Model-specific windows such as `7d_sonnet` are ignored; CPA's own cooldown handles their 429.
 - A reading hovering at the reserve can move a guest's session between accounts.
+- A saved reading at or below the reserve keeps the key off the account until its recorded reset. An early usage reset by the provider isn't seen until the account serves a request (another key's or a key without a policy).
+- A crash loses up to one minute of readings; a clean stop saves them.
+- An account logged in again under a new auth ID starts without a reading.
+- `quota-readings.json` holds rate-limit header values and auth IDs, which contain account emails, but no tokens. It is mode 0600 in the policy file's folder.
 - A realtime client secret issued through a plugin access provider can't be checked against that provider's keys; it keeps working until it expires (2 hours at most).
 - With `home.enabled`, the Gemini model-detail route (`GET /v1beta/models/{model}`) goes to the Home handler (`internal/api/server_routes.go`, `geminiGetHandler` → `handleHomeGeminiModel`), which returns the catalog entry without the policy filter. A key can read a hidden model's catalog entry there; requests for that model are still refused (review r1, F15).
