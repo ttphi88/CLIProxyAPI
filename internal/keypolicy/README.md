@@ -65,7 +65,7 @@ CPA keeps `Auth.Quota` in memory only, so after a restart every account would re
 ```
 
 - The server saves every minute and once more in `Stop`. Each listed account keeps the newer of its live and saved snapshot; accounts CPA no longer lists are dropped. The file is written only when it changes, through a temp file, fsync and rename, with mode 0600.
-- The gate, the refusal and the accounts view use the newer of the live and the saved snapshot. A saved snapshot of another provider is ignored. The quota rule above applies to it unchanged, so a saved reading above the reserve is stale after 15 minutes, and one at or below it counts until its reset.
+- The gate, the refusal and the accounts view use the newer of the live and the saved snapshot. A saved snapshot of another provider, or one dated more than a minute ahead of the clock (the clock stepped back across a restart, or a hand edit), is ignored, and the next save drops it. The quota rule above applies to it unchanged, so a saved reading above the reserve is stale after 15 minutes, and one at or below it counts until its reset.
 - A missing or corrupt file starts empty with a warning; the next save replaces it. It never affects the policy store.
 - CPA's own `Auth.Quota`, the scheduler and the management auth-files view never see saved readings.
 

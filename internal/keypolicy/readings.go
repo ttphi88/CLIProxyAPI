@@ -20,6 +20,12 @@ import (
 // account's last quota reading across restarts.
 const ReadingsFile = "quota-readings.json"
 
+// futureSlack is how far ahead of the clock a saved reading may be dated and
+// still count. A reading dated later (the clock stepped back across a
+// restart, or a hand edit) would otherwise override every live reading and
+// never go stale.
+const futureSlack = time.Minute
+
 // Readings keeps the last quota snapshot of each Claude and Codex account, so
 // the reserve rule still knows an account's quota after a restart, before the
 // account serves a request. CPA's own Auth.Quota stays in memory only and is
@@ -74,7 +80,7 @@ func (r *Readings) Quota(auth *coreauth.Auth) coreauth.QuotaState {
 	if r == nil {
 		return quota
 	}
-	saved, found := (*r.saved.Load())[auth.ID]
+	saved, found := r.load()[auth.ID]
 	if found && savedWins(auth, saved) {
 		quota.ObservedAt = saved.ObservedAt
 		quota.Signals = saved.Signals
@@ -82,10 +88,19 @@ func (r *Readings) Quota(auth *coreauth.Auth) coreauth.QuotaState {
 	return quota
 }
 
+// load returns the saved readings; the zero value of Readings has none.
+func (r *Readings) load() map[string]SavedReading {
+	if saved := r.saved.Load(); saved != nil {
+		return *saved
+	}
+	return nil
+}
+
 // savedWins reports whether the saved reading is the account's newer snapshot.
+// A reading dated more than futureSlack ahead of the clock counts as absent.
 func savedWins(auth *coreauth.Auth, saved SavedReading) bool {
 	return !saved.ObservedAt.IsZero() && normalizedProvider(saved.Provider) == normalizedProvider(auth.Provider) &&
-		saved.ObservedAt.After(auth.Quota.ObservedAt)
+		saved.ObservedAt.After(auth.Quota.ObservedAt) && !saved.ObservedAt.After(time.Now().Add(futureSlack))
 }
 
 // Save merges the listed accounts' live snapshots into the saved readings: each
@@ -98,7 +113,7 @@ func (r *Readings) Save(auths []*coreauth.Auth) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	current := *r.saved.Load()
+	current := r.load()
 	next := make(map[string]SavedReading, len(auths))
 	for _, auth := range auths {
 		if auth == nil || auth.ID == "" {
