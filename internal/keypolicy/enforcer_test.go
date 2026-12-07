@@ -72,7 +72,8 @@ func TestAdmitChecksTheRequestedModel(t *testing.T) {
 		t.Fatalf("disallowed model: gate %v refusal %+v, want 403", gate, refusal)
 	}
 	body := decodeRefusal(t, refusal)
-	if body.Error.Code != "model_not_allowed" || body.Error.Type != "permission_error" || body.Error.Retryable {
+	// Codex never retries model_not_found; it retries a 403 with any other code.
+	if body.Error.Code != "model_not_found" || body.Error.Type != "permission_error" || body.Error.Retryable {
 		t.Fatalf("refusal body = %+v", body)
 	}
 	if gate, refusal := e.Admit(guestKey, "gpt-6-luna", nil, nil); refusal != nil || gate == nil {
@@ -132,8 +133,10 @@ func TestFilterModelList(t *testing.T) {
 			`{"data":[],"has_more":false,"first_id":null,"last_id":null}`},
 		{"gemini", `{"models":[{"name":"models/gemini-3-pro"},{"name":"models/gpt-6-luna"}]}`,
 			`{"models":[{"name":"models/gpt-6-luna"}]}`},
-		{"codex client", `{"models":[{"slug":"gpt-6-luna","x":1},{"slug":"gpt-6-sol"}]}`,
-			`{"models":[{"slug":"gpt-6-luna","x":1}]}`},
+		// Codex merges this list into the models it ships with by slug, so a
+		// blocked model stays in the list, hidden, to replace Codex's own copy.
+		{"codex client", `{"models":[{"slug":"gpt-6-luna","visibility":"list","x":1},{"slug":"gpt-6-sol","visibility":"list","y":2},{"slug":"gpt-6-astra"}]}`,
+			`{"models":[{"slug":"gpt-6-luna","visibility":"list","x":1},{"slug":"gpt-6-sol","visibility":"hide","y":2},{"slug":"gpt-6-astra","visibility":"hide"}]}`},
 		{"unknown shape", `{"something":[{"id":"gpt-6-sol"}]}`, `{"something":[{"id":"gpt-6-sol"}]}`},
 	} {
 		if got := string(e.FilterModelList(guestKey, []byte(tc.in))); got != tc.want {

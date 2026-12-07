@@ -156,8 +156,8 @@ func TestKeyPolicyRefusesDisallowedModelBeforeAnyAccount(t *testing.T) {
 			handler, executor, _ := newKeyPolicyHandler(t, 80)
 			guest := coreusage.WithAPIKey(context.Background(), keyPolicyGuest)
 			errMsg := run(handler, guest, keyPolicyOther)
-			if code := refusalCode(t, errMsg); code != "model_not_allowed" || errMsg.StatusCode != http.StatusForbidden {
-				t.Fatalf("disallowed model: %d %s, want 403 model_not_allowed", errMsg.StatusCode, code)
+			if code := refusalCode(t, errMsg); code != "model_not_found" || errMsg.StatusCode != http.StatusForbidden {
+				t.Fatalf("disallowed model: %d %s, want 403 model_not_found", errMsg.StatusCode, code)
 			}
 			if executor.called() != 0 {
 				t.Fatalf("upstream called %d times for a refused model", executor.called())
