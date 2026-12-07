@@ -86,7 +86,10 @@ func (e *Enforcer) Admit(apiKey, requestedModel string, body []byte, accounts Ac
 			`the request body names "model" more than once`, 0)
 	}
 	if !policy.AllowsModel(requestedModel) {
-		return nil, newRefusal(http.StatusForbidden, "permission_error", "model_not_allowed",
+		// The code is model_not_found because Codex retries a 403 with any
+		// other code five times, and then five more after it falls back from
+		// WebSocket to HTTPS; it never retries model_not_found.
+		return nil, newRefusal(http.StatusForbidden, "permission_error", "model_not_found",
 			fmt.Sprintf("model %q is not allowed for this API key", requestedModel), 0)
 	}
 	if len(policy.Reserves) == 0 {
@@ -157,8 +160,11 @@ var unknownListShape sync.Once
 // FilterModelList hides the models the key may not call. It keeps every other
 // field, filters data[].id (OpenAI, Claude) and models[].name without
 // "models/" (Gemini) or models[].slug (Codex client format), and recomputes
-// Claude's first_id and last_id. An unknown shape passes through: the request
-// check, not the list, is the security boundary.
+// Claude's first_id and last_id. A Codex entry the key may not call stays in
+// the list with "visibility":"hide": Codex merges this list by slug into the
+// models it ships with, so a dropped entry would still show from its own copy.
+// An unknown shape passes through: the request check, not the list, is the
+// security boundary.
 func (e *Enforcer) FilterModelList(apiKey string, body []byte) []byte {
 	policy, ok, refusal := e.policyFor(apiKey)
 	if refusal == nil && (!ok || policy.Models.Mode == ModelsAll) {
@@ -187,6 +193,9 @@ func (e *Enforcer) FilterModelList(apiKey string, body []byte) []byte {
 				checked = claudemodels.ResolveClaudeModelIDPrefix(id)
 			}
 			if id == "" || !allows(checked) {
+				if hidden, ok := hiddenCodexEntry(field, item); ok {
+					kept = append(kept, hidden)
+				}
 				continue
 			}
 			kept = append(kept, item.Raw)
@@ -208,6 +217,19 @@ func (e *Enforcer) FilterModelList(apiKey string, body []byte) []byte {
 		return body
 	}
 	return doc.Bytes()
+}
+
+// hiddenCodexEntry returns a Codex client-format entry (models[] with a slug)
+// with its visibility set to "hide", which keeps it out of Codex's model picker.
+func hiddenCodexEntry(field string, item ojson.Result) (string, bool) {
+	if field != "models" || item.Get("slug").String() == "" {
+		return "", false
+	}
+	entry := ojson.NewDocString(item.Raw)
+	if err := entry.Set("visibility", "hide"); err != nil {
+		return "", false
+	}
+	return string(entry.Bytes()), true
 }
 
 func modelListID(field string, item ojson.Result) string {
