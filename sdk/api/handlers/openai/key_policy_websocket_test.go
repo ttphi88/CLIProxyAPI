@@ -71,7 +71,7 @@ func TestResponsesWebsocketSendsKeyPolicyRefusals(t *testing.T) {
 		status int
 		code   string
 	}{
-		other:   {http.StatusForbidden, "model_not_allowed"},
+		other:   {http.StatusForbidden, "model_not_found"},
 		allowed: {http.StatusTooManyRequests, "key_reserve_exhausted"},
 	} {
 		t.Run(model, func(t *testing.T) {

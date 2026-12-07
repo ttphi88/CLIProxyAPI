@@ -332,8 +332,8 @@ EOF
   # 1. A disallowed model is refused before any account is touched.
   local before after
   before=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
-  expect "a key allowed only kp-model-x gets 403 model_not_allowed for kp-model-y" \
-    kp_expect y1 "$KP_GUEST" kp-model-y 403 model_not_allowed
+  expect "a key allowed only kp-model-x gets 403 model_not_found for kp-model-y" \
+    kp_expect y1 "$KP_GUEST" kp-model-y 403 model_not_found
   after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
   expect "the mock upstream received no request for it (count $before before, $after after)" test "$before" = "$after"
   expect "a body naming the model twice gets 400 duplicate_model_field on /v1/responses and /backend-api/codex/responses, and reaches no account" \
@@ -344,6 +344,9 @@ EOF
   expect "that key's /v1/models lists only kp-model-x" \
     test "$(grep -o '"id":"[^"]*"' "$OUT/kp-models-guest.out" | sort -u | tr -d '\n')" = '"id":"kp-model-x"'
   expect "GET /v1/models/kp-model-y answers 404 for that key" test "$(kp_get detail-y "$KP_GUEST" /v1/models/kp-model-y)" = 404
+  # Codex merges its list by slug into the models it ships with, so a blocked
+  # model stays in the Codex format, hidden, to replace Codex's own copy.
+  expect "that key's Codex-format list (?client_version=) lists kp-model-x and hides kp-model-y" kp_codex_list
 
   # 3. The weekly reserve: account a reports 85% of the week used.
   local now reset_a reset_b
@@ -449,6 +452,40 @@ kp_expect() {
   echo "kp_expect $1: status $got, body $(head -c 400 "$OUT/kp-$1.out")"
   test "$got" = "$4" || return 1
   [[ -z $5 ]] || grep -q "\"code\":\"$5\"" "$OUT/kp-$1.out"
+}
+
+# codex_entry <file> <slug>: print the top-level entry of the Codex-format
+# "models" array whose slug is <slug>. Entries hold nested objects, so this
+# counts braces outside strings instead of matching with grep.
+codex_entry() {
+  awk -v want="\"slug\":\"$2\"" '
+    { s = s $0 }
+    END {
+      start = index(s, "\"models\":[")
+      if (!start) exit 1
+      depth = 0; instr = 0; esc = 0; entry = ""
+      for (i = start + length("\"models\":["); i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (depth > 0) entry = entry c
+        if (instr) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") instr = 0; continue }
+        if (c == "\"") { instr = 1; continue }
+        if (c == "{") { if (depth == 0) entry = c; depth++ }
+        else if (c == "}") { depth--; if (depth == 0 && index(entry, want)) { print entry; exit 0 } }
+        else if (c == "]" && depth == 0) break
+      }
+      exit 1
+    }' "$1"
+}
+
+# kp_codex_list: the guest key's Codex-format model list lists kp-model-x and
+# hides kp-model-y.
+kp_codex_list() {
+  local code x y
+  code=$(kp_get models-codex "$KP_GUEST" '/v1/models?client_version=0.174.0')
+  x=$(codex_entry "$OUT/kp-models-codex.out" kp-model-x) || true
+  y=$(codex_entry "$OUT/kp-models-codex.out" kp-model-y) || true
+  echo "kp_codex_list: status $code; kp-model-x ${x:0:200}; kp-model-y ${y:0:200}"
+  test "$code" = 200 && [[ $x == *'"visibility":"list"'* && $y == *'"visibility":"hide"'* ]]
 }
 
 # kp_reserve_refused <name> <model> <unix reset>: 429 key_reserve_exhausted with
@@ -570,13 +607,13 @@ kp_lifecycle() {
   code=$(kp_mgmt POST /key-policies/keys '{"key":"'"$KP_ROT_OLD"'","policy":'"$1"'}')
   echo "create: $code $(cat "$OUT/kp-mgmt.out")"
   [[ $code == 200 ]] || return 1
-  kp_expect rot1 "$KP_ROT_OLD" kp-model-y 403 model_not_allowed || return 1
+  kp_expect rot1 "$KP_ROT_OLD" kp-model-y 403 model_not_found || return 1
   code=$(kp_mgmt POST "/key-policies/keys/$old/rotate" '{"new_key":"'"$KP_ROT_NEW"'"}')
   echo "rotate: $code $(cat "$OUT/kp-mgmt.out")"
   [[ $code == 200 ]] || return 1
   kp_mgmt_grep GET /key-policies "\"$new\"" || return 1
   if grep -q "\"$old\"" "$OUT/kp-mgmt.out"; then echo "the old key's policy is still stored"; return 1; fi
-  kp_expect rot2 "$KP_ROT_NEW" kp-model-y 403 model_not_allowed || return 1 # the policy moved
+  kp_expect rot2 "$KP_ROT_NEW" kp-model-y 403 model_not_found || return 1 # the policy moved
   kp_expect rot3 "$KP_ROT_OLD" kp-model-x 401 "" || return 1
   code=$(kp_mgmt DELETE "/key-policies/keys/$new")
   echo "delete: $code $(cat "$OUT/kp-mgmt.out")"
@@ -594,7 +631,7 @@ kp_repair() {
   echo "repair: $code $(cat "$OUT/kp-mgmt.out")"
   [[ $code == 200 ]] || return 1
   test "$(kp_get repaired "$KP_OWNER" /v1/models)" = 200 &&
-    kp_expect repaired-guest "$KP_GUEST" kp-model-y 403 model_not_allowed
+    kp_expect repaired-guest "$KP_GUEST" kp-model-y 403 model_not_found
 }
 
 # row_id <rows> <status> <n>: the id of the n-th oldest row with that status.
