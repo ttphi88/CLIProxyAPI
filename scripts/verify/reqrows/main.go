@@ -1,8 +1,8 @@
 // Command reqrows prints every row of a SQLite request log, oldest first, as
 // tab-separated id, request_id, method, status and url, which `reqlog list`
-// leaves out or shortens. Used by: scripts/custom-verify.sh and
-// scripts/verify/codex-ws-log-e2e.sh, to find a WebSocket connection's GET row
-// and its WS turn rows.
+// leaves out or shortens. Used by: scripts/custom-verify.sh and the --ws-log
+// mode of scripts/verify/codex-idle-e2e.sh, to find a WebSocket connection's
+// GET row and its WS turn rows.
 //
 //	reqrows <db>
 package main
