@@ -25,11 +25,15 @@ A Responses WebSocket (`GET /v1/responses` or `/backend-api/codex/responses` wit
 
 - The connection's `GET` row: its time, duration, status and headers as for any request, an empty body, and as response the events that came before the first turn (usually none).
 - One row per turn with method `WS`, the connection's `request_id`, URL, `key_hash` and headers, and:
-  - `ts`: when the client's frame (`response.create` or `response.append`) arrived; `duration_ms`: until the turn's last response event.
+  - `ts`: when the proxy started the turn, taking the client's frame (`response.create` or `response.append`) from its queue; `duration_ms`: until the event that ended the turn (the one that sets its status), or its last response event when nothing ended it.
   - `model` and body: the frame as the client sent it (trimmed of surrounding whitespace), deduplicated like any body, so the `input` items repeated across turns are stored once.
   - response: the turn's events as the proxy logged them, each with its `Timestamp:` and `Event: websocket.<kind>` lines: what the proxy sent back, and a `websocket.disconnect` when the connection ended during or after the turn.
   - status from the turn's first ending event: 200 for `response.completed`, `response.done` or `response.incomplete`; 502 for `response.failed`; for `error`, its `status` (or `status_code`), else 500; 0 when the turn has no ending event, as when the client disconnected mid-turn.
   - no `upstream`: upstream errors stay on the `GET` row.
+
+Some frames get no row: one the proxy rejects as stale after an upstream loss, and one of only whitespace. Their error event sits in the previous turn's response, after that turn's ending event, so it changes neither that turn's status nor its duration.
+
+In Codex response-steering (duplex) mode (`codex.response-steering: true`), the proxy hands the client's later frames straight to the upstream connection, and only the first frame is logged as a request. Such a socket gets one `WS` row: the first frame as its body, the events of every later turn in its response, the status and duration of the first turn to end, and the first frame's model. Steering sockets are never idle-closed, so their timeline stays in memory until the client disconnects.
 
 The `GET` row and its turn rows are written in one transaction. A timeline whose format the logger doesn't recognise is stored whole as the `GET` row's response, with a warning in CPA's log. `method = 'WS'` is a convention of this database, not an HTTP method. A connection's turns, in order: `SELECT id, ts, status, model FROM requests WHERE request_id = ? AND method = 'WS' ORDER BY id`.
 
