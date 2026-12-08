@@ -33,7 +33,7 @@ A Responses WebSocket (`GET /v1/responses` or `/backend-api/codex/responses` wit
 
 Some frames get no row: one the proxy rejects as stale after an upstream loss, and one of only whitespace. Their error event sits in the previous turn's response, after that turn's ending event, so it changes neither that turn's status nor its duration.
 
-In Codex response-steering (duplex) mode (`codex.response-steering: true`), the proxy hands the client's later frames straight to the upstream connection, and only the first frame is logged as a request. Such a socket gets one `WS` row: the first frame as its body, the events of every later turn in its response, the status and duration of the first turn to end, and the first frame's model. Steering sockets are never idle-closed, so their timeline stays in memory until the client disconnects.
+In Codex response-steering (duplex) mode (`upstream.codex.response-steering: true`), the proxy hands the client's later frames straight to the upstream connection, and only the first frame is logged as a request. Such a socket gets one `WS` row: the first frame as its body, the events of every later turn in its response, the status and duration of the first turn to end, and the first frame's model. Steering sockets are never idle-closed, so their timeline stays in memory until the client disconnects.
 
 The `GET` row and its turn rows are written in one transaction. A timeline whose format the logger doesn't recognise is stored whole as the `GET` row's response, with a warning in CPA's log. `method = 'WS'` is a convention of this database, not an HTTP method. A connection's turns, in order: `SELECT id, ts, status, model FROM requests WHERE request_id = ? AND method = 'WS' ORDER BY id`.
 
