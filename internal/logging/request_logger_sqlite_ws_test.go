@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -293,5 +294,53 @@ func TestWSTurnRowsInOneTransaction(t *testing.T) {
 	))
 	if rows := w.rows("ws-atomic"); len(rows) != 0 {
 		t.Fatalf("a failed turn insert left %d row(s) (first: %s), want none", len(rows), rows[0].Method)
+	}
+}
+
+// A turn ends at its ending event: an error for a stale frame, logged later in
+// the same turn, changes neither its status nor its duration.
+func TestWSTurnDurationEndsAtEndingEvent(t *testing.T) {
+	w := newWSTestLog(t)
+	w.connection("ws-stale", wsTimeline(
+		wsEvent("2026-12-08T10:00:00Z", "request", `{"model":"m","input":[]}`),
+		wsEvent("2026-12-08T10:00:01Z", "response", `{"type":"response.completed"}`),
+		wsEvent("2026-12-08T10:00:30Z", "response", `{"type":"error","status":400,"error":{"code":"previous_response_not_found"}}`),
+	))
+	rows := w.rows("ws-stale")
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
+	if rows[1].Status != 200 || rows[1].Duration != time.Second {
+		t.Fatalf("WS row status=%d duration=%s, want 200 and 1s", rows[1].Status, rows[1].Duration)
+	}
+}
+
+// Splitting a long connection's timeline allocates the rows, not more copies
+// of the timeline: the middleware already hands the logger a private copy.
+func TestWSTurnSplitDoesNotCopyTimeline(t *testing.T) {
+	var b strings.Builder
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	pad := strings.Repeat("x", 4000)
+	for i := 0; i < 2000; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		b.WriteString(wsEvent(ts.Format(time.RFC3339Nano), "request", `{"model":"m","input":[]}`) + "\n")
+		b.WriteString(wsEvent(ts.Add(500*time.Millisecond).Format(time.RFC3339Nano), "response", `{"type":"response.completed","pad":"`+pad+`"}`) + "\n")
+	}
+	timeline := []byte(strings.TrimSpace(b.String()))
+	l := &SQLiteRequestLogger{queue: make(chan []*reqlogdb.Record, 1)} // no writer: the batch stays queued
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	if err := l.LogRequest("/v1/responses", "GET", wsTestHeaders, nil, 101, nil, nil, timeline, nil, nil, nil, nil, "ws-copies", base, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	batch := <-l.queue
+	if len(batch) != 2001 {
+		t.Fatalf("batch has %d rows, want 2001", len(batch))
+	}
+	alloc := after.TotalAlloc - before.TotalAlloc
+	if ratio := float64(alloc) / float64(len(timeline)); ratio > 0.5 {
+		t.Fatalf("splitting a %d-byte timeline allocated %d bytes (%.1fx), want under 0.5x", len(timeline), alloc, ratio)
 	}
 }

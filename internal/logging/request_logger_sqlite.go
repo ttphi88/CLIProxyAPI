@@ -69,15 +69,15 @@ func (l *SQLiteRequestLogger) LogRequest(url, method string, requestHeaders map[
 	if decoded, err := (&FileRequestLogger{}).decompressResponse(responseHeaders, response); err == nil {
 		response = decoded
 	}
-	if len(response) == 0 {
-		response = websocketTimeline
-	}
 	conn := newSQLiteRecord(url, method, requestHeaders, body, statusCode, response, apiRequest, apiResponse, apiWebsocketTimeline, apiResponseErrors, requestID, requestTimestamp)
-	if turns, ok := splitWebsocketTurns(conn, websocketTimeline); ok { // a Responses WebSocket: one row per turn
-		l.enqueueBatch(append([]*reqlogdb.Record{conn}, turns...))
-		return nil
+	if len(response) == 0 && len(websocketTimeline) > 0 { // the middleware's private copy: kept without another
+		if turns, ok := splitWebsocketTurns(conn, websocketTimeline); ok { // a Responses WebSocket: one row per turn
+			l.enqueueBatch(append([]*reqlogdb.Record{conn}, turns...))
+			return nil
+		}
+		conn.Response = websocketTimeline // a timeline that doesn't parse: stored whole
 	}
-	l.enqueue(conn) // not a WebSocket, or a timeline that doesn't parse: stored whole
+	l.enqueue(conn)
 	return nil
 }
 
