@@ -69,6 +69,7 @@ func init() {
 // SetResponsesWebsocketCompressionEnabled controls compression for future upgrades.
 func SetResponsesWebsocketCompressionEnabled(enabled bool) {
 	responsesWebsocketCompressionEnabled.Store(enabled)
+	loadResponsesWebsocketIdleTimeoutOnce() // fork: idle close: read when the server is built, after logging is set up
 }
 
 var responsesWebsocketUpgrader = websocket.Upgrader{
@@ -647,6 +648,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	if h.KeyPolicyRefusesDuplex(c) { // fork: duplex follow-ups skip the account pick, so keys with a policy use per-turn picks
 		duplexInput = nil
 	}
+	if duplexInput != nil { // fork: idle close: duplex turns never return to the idle timer
+		warnResponsesWebsocketIdleCloseSteering()
+	}
 	downstreamSessionKey := websocketDownstreamSessionKey(c.Request)
 	retainResponsesWebsocketToolCaches(downstreamSessionKey)
 	clientIP := websocketClientAddress(c)
@@ -874,7 +878,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		case <-socketCtx.Done():
 			errReadMessage = context.Cause(socketCtx)
 		case <-idle.expired(): // fork: idle close
-			if len(input) > 0 { // fork: idle close: a queued client message runs instead
+			runResponsesWebsocketIdleExpiredHook(func() int { return len(input) }) // fork: idle close
+			if len(input) > 0 {                                                    // fork: idle close: a queued client message runs instead
 				continue
 			}
 			idle.close(writer, passthroughSessionID, clientIP) // fork: idle close

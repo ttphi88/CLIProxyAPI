@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,6 +89,11 @@ func setIdleCloseEnv(t *testing.T, value string, unset bool) {
 // after delay and returns the model name and the WebSocket URL.
 func startIdleCloseServer(t *testing.T, delay time.Duration) (string, string) {
 	t.Helper()
+	return startIdleCloseServerWithConfig(t, delay, &sdkconfig.SDKConfig{})
+}
+
+func startIdleCloseServerWithConfig(t *testing.T, delay time.Duration, cfg *sdkconfig.SDKConfig) (string, string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	executor := &idleCloseExecutor{delay: delay}
 	manager := coreauth.NewManager(nil, nil, nil)
@@ -101,7 +107,7 @@ func startIdleCloseServer(t *testing.T, delay time.Duration) (string, string) {
 	registry.GetGlobalRegistry().RegisterClient(authID, executor.Identifier(), []*registry.ModelInfo{{ID: model}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
 
-	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(cfg, manager))
 	router := gin.New()
 	router.GET("/v1/responses", h.ResponsesWebsocket)
 	server := httptest.NewServer(router)
@@ -122,10 +128,22 @@ func dialIdleClose(t *testing.T, url string) *websocket.Conn {
 // runIdleCloseTurn sends one response.create and reads until response.completed.
 // It fails on any close or error frame, so a turn closed early is caught.
 func runIdleCloseTurn(conn *websocket.Conn, model string, n int) error {
+	if errWrite := writeIdleCloseTurn(conn, model, n); errWrite != nil {
+		return errWrite
+	}
+	return readIdleCloseTurn(conn, n)
+}
+
+func writeIdleCloseTurn(conn *websocket.Conn, model string, n int) error {
 	request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"turn %d"}]}]}`, model, n)
 	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(request)); errWrite != nil {
 		return fmt.Errorf("turn %d: write: %w", n, errWrite)
 	}
+	return nil
+}
+
+// readIdleCloseTurn reads until response.completed; a close or error event fails it.
+func readIdleCloseTurn(conn *websocket.Conn, n int) error {
 	if errDeadline := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); errDeadline != nil {
 		return errDeadline
 	}
@@ -268,6 +286,110 @@ func TestResponsesWebsocketIdleCloseOffValues(t *testing.T) {
 	for i, tc := range cases {
 		if errTurn := runIdleCloseTurn(conns[i], model, 2); errTurn != nil {
 			t.Fatalf("%s: socket did not stay open through 3s of silence: %v", tc.name, errTurn)
+		}
+	}
+}
+
+// A socket that connects and never sends a frame is closed with 1000 "idle
+// timeout" after the timeout, and within 2 s of it.
+func TestResponsesWebsocketIdleCloseSilentFromConnect(t *testing.T) {
+	setIdleCloseEnv(t, "1s", false)
+	_, url := startIdleCloseServer(t, 0)
+	dialed := time.Now()
+	conn := dialIdleClose(t, url)
+	closeErr, elapsed := waitIdleClose(t, conn, dialed)
+	assertIdleClose(t, closeErr, elapsed, time.Second)
+}
+
+// When the timer fires while a client request is already queued, the request
+// runs instead of the close: its turn completes on the same socket.
+func TestResponsesWebsocketIdleCloseQueuedMessageRunsInstead(t *testing.T) {
+	setIdleCloseEnv(t, "1s", false)
+	model, url := startIdleCloseServer(t, 0)
+	conn := dialIdleClose(t, url)
+
+	// On the first expiry only, the client sends a request and the hook waits
+	// until the loop's input queue holds it, so the timer and the message are
+	// both ready when the loop decides.
+	queuedAtExpiry := make(chan error, 1)
+	var fired atomic.Bool
+	hook := func(queued func() int) {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
+		if errWrite := writeIdleCloseTurn(conn, model, 1); errWrite != nil {
+			queuedAtExpiry <- errWrite
+			return
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for queued() == 0 {
+			if time.Now().After(deadline) {
+				queuedAtExpiry <- errors.New("the request never reached the loop's input queue")
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		queuedAtExpiry <- nil
+	}
+	responsesWebsocketIdleExpiredHook.Store(&hook)
+	t.Cleanup(func() { responsesWebsocketIdleExpiredHook.Store(nil) })
+
+	if errTurn := readIdleCloseTurn(conn, 1); errTurn != nil {
+		t.Fatalf("the request queued at expiry did not run: %v", errTurn)
+	}
+	select {
+	case errQueued := <-queuedAtExpiry:
+		if errQueued != nil {
+			t.Fatal(errQueued)
+		}
+	default:
+		t.Fatal("the turn completed without the timer firing first")
+	}
+	// The socket is still open: the next close is the idle close after this turn.
+	closeErr, elapsed := waitIdleClose(t, conn, time.Now())
+	assertIdleClose(t, closeErr, elapsed, time.Second)
+}
+
+// With the idle close on, a socket that opens with Codex response steering
+// logs one warning per process that duplex sockets are not idle-closed; with
+// the idle close off it logs none.
+func TestResponsesWebsocketIdleCloseSteeringWarnsOnce(t *testing.T) {
+	previousHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(previousHooks) })
+	logHook := logtest.NewGlobal()
+	warnings := func() int {
+		n := 0
+		for _, entry := range logHook.AllEntries() {
+			if entry.Level == log.WarnLevel && strings.Contains(entry.Message, "steering") && strings.Contains(entry.Message, responsesWebsocketIdleTimeoutEnv) {
+				n++
+			}
+		}
+		return n
+	}
+	responsesWebsocketIdleSteeringWarned.Store(false)
+	t.Cleanup(func() { responsesWebsocketIdleSteeringWarned.Store(false) })
+
+	cases := []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{name: "on", value: "1m", want: 1},
+		{name: "off", value: "0", want: 0},
+	}
+	for _, tc := range cases {
+		logHook.Reset()
+		responsesWebsocketIdleSteeringWarned.Store(false)
+		setIdleCloseEnv(t, tc.value, false)
+		model, url := startIdleCloseServerWithConfig(t, 0, &sdkconfig.SDKConfig{CodexResponseSteering: true})
+		for i := 1; i <= 2; i++ {
+			// A completed turn shows the handler is past its setup, warning included.
+			if errTurn := runIdleCloseTurn(dialIdleClose(t, url), model, i); errTurn != nil {
+				t.Fatalf("%s: socket %d: %v", tc.name, i, errTurn)
+			}
+		}
+		if got := warnings(); got != tc.want {
+			t.Fatalf("%s: steering warnings after two sockets = %d, want %d (entries: %v)", tc.name, got, tc.want, logHook.AllEntries())
 		}
 	}
 }
