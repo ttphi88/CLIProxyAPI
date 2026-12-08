@@ -629,7 +629,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	codexResponseSteering := false
 	if h != nil {
 		if cfg := h.CurrentConfig(); cfg != nil {
-			requestLogEnabled = cfg.RequestLog
+			requestLogEnabled = cfg.RequestLog || c.GetBool(logging.RequestLogActiveContextKey) // fork: ws turn log
 			codexResponseSteering = cfg.CodexResponseSteering
 		}
 	}
