@@ -19,6 +19,22 @@ One row in `requests` per proxied request (management endpoints are never logged
 
 Every blob is zstd-compressed.
 
+## WebSocket turns
+
+A Responses WebSocket (`GET /v1/responses` or `/backend-api/codex/responses` with `Upgrade: websocket`, as Codex uses) carries many turns on one connection. When the connection closes, the logger stores:
+
+- The connection's `GET` row: its time, duration, status and headers as for any request, an empty body, and as response the events that came before the first turn (usually none).
+- One row per turn with method `WS`, the connection's `request_id`, URL, `key_hash` and headers, and:
+  - `ts`: when the client's frame (`response.create` or `response.append`) arrived; `duration_ms`: until the turn's last response event.
+  - `model` and body: the frame as the client sent it (trimmed of surrounding whitespace), deduplicated like any body, so the `input` items repeated across turns are stored once.
+  - response: the turn's events as the proxy logged them, each with its `Timestamp:` and `Event: websocket.<kind>` lines: what the proxy sent back, and a `websocket.disconnect` when the connection ended during or after the turn.
+  - status from the turn's first ending event: 200 for `response.completed`, `response.done` or `response.incomplete`; 502 for `response.failed`; for `error`, its `status` (or `status_code`), else 500; 0 when the turn has no ending event, as when the client disconnected mid-turn.
+  - no `upstream`: upstream errors stay on the `GET` row.
+
+The `GET` row and its turn rows are written in one transaction. A timeline whose format the logger doesn't recognise is stored whole as the `GET` row's response, with a warning in CPA's log. `method = 'WS'` is a convention of this database, not an HTTP method. A connection's turns, in order: `SELECT id, ts, status, model FROM requests WHERE request_id = ? AND method = 'WS' ORDER BY id`.
+
+This works whatever `request-log` says: the middleware marks every request the SQLite logger records, and the WebSocket handler keeps its timeline for marked requests (hooks marked `// fork: ws turn log`). The timeline stays in memory until the connection closes; `CPA_RESPONSES_WS_IDLE_TIMEOUT` ends idle connections.
+
 ## Deduplication
 
 Clients resend the whole conversation on every turn. The logger cuts a JSON body into a head plus parts: `system`, `tools`, `instructions` and `systemInstruction` whole, and each element of `messages`, `input` and `contents`. Each part is stored once in `blobs`, keyed by its sha256 (first 16 bytes). A request row keeps the head and the list of part hashes. On 3,490 real Claude Code requests (1.38 GB of bodies) the database was 50 MB.
@@ -38,6 +54,6 @@ Metadata columns are plain SQL: `sqlite3 requests.sqlite "SELECT model, count(*)
 
 ## Limits
 
-- Writes run on one background goroutine with a queue of 32 requests. When the queue is full, records are dropped with a warning; requests are never slowed down.
-- Records still in the queue when the process stops are lost.
+- Writes run on one background goroutine with a queue of 32 requests; a WebSocket connection and its turns take one place. When the queue is full, records are dropped with a warning; requests are never slowed down.
+- Records still in the queue when the process stops are lost, and so are the turns of WebSocket connections still open.
 - There is no automatic retention. Delete old rows with SQL; blobs no longer referenced stay until a cleanup removes them.
