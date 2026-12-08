@@ -9,7 +9,9 @@
 #          request keeps the upstream error. Then start a second proxy with
 #          CPA_KEY_POLICY_FILE set and check client-key policies: model lists,
 #          quota reserves (also across a restart), route refusals, key lifecycle
-#          and a missing policy file. No accounts or network needed.
+#          and a missing policy file. Then start a third proxy with
+#          CPA_RESPONSES_WS_IDLE_TIMEOUT=2s and check that it closes silent
+#          Responses WebSockets, and only those. No accounts or network needed.
 #
 # Prints one PASS or FAIL line per check and ends with "RESULT: PASS" or
 # "RESULT: FAIL" and the evidence folder; exit code 0 means every check passed.
@@ -101,7 +103,8 @@ check() {
   local fork=(internal/reqlogdb internal/logging/request_logger_sqlite.go cmd/reqlog scripts/verify
     internal/keypolicy sdk/cliproxy/auth/account_gate.go sdk/cliproxy/auth/account_gate_keyreserve_test.go
     sdk/api/handlers/key_policy.go sdk/api/handlers/key_policy_test.go internal/api/server_keypolicy.go
-    internal/api/server_keypolicy_test.go internal/api/handlers/management/key_policy_keys.go)
+    internal/api/server_keypolicy_test.go internal/api/handlers/management/key_policy_keys.go
+    sdk/api/handlers/openai/openai_responses_websocket_idle.go sdk/api/handlers/openai/openai_responses_websocket_idle_test.go)
   gofmt_clean() {
     local bad
     bad=$(gofmt -l "${fork[@]}")
@@ -112,6 +115,7 @@ check() {
   step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/... ./internal/keypolicy/
   step "go test reqlogdb, logging, api" go test -skip "$FLAKY" ./internal/reqlogdb/ ./internal/logging/ ./internal/api/...
   step "go test keypolicy, handlers, auth key reserve" go_test_keypolicy
+  step "go test Responses WebSocket idle close" go test -run IdleClose ./sdk/api/handlers/openai/
   step "go build ./cmd/..." go build -o /dev/null ./cmd/...
 }
 
@@ -167,8 +171,8 @@ smoke() {
   trap cleanup EXIT
   export CGO_ENABLED=1
   if ! { go build -o "$bin/cpa" ./cmd/server && go build -o "$bin/reqlog" ./cmd/reqlog &&
-    go build -o "$bin/mock" ./scripts/verify/mockupstream; } >>"$OUT/smoke.log" 2>&1; then
-    echo "FAIL smoke: build cpa, reqlog and the mock upstream (see $SHOW/smoke.log)"
+    go build -o "$bin/mock" ./scripts/verify/mockupstream && go build -o "$bin/wsclient" ./scripts/verify/wsclient; } >>"$OUT/smoke.log" 2>&1; then
+    echo "FAIL smoke: build cpa, reqlog, the mock upstream and the WebSocket client (see $SHOW/smoke.log)"
     failures=$((failures + 1))
     return
   fi
@@ -203,7 +207,7 @@ api-keys:
 EOF
   # The proxy writes downloaded assets (static/) to its working directory.
   # MANAGEMENT_PASSWORD only lets the key-policy check see that management answers.
-  (cd "$run" && CPA_REQUEST_LOG_DB="$run/requests.sqlite" MANAGEMENT_PASSWORD="$MGMT_KEY" CPA_KEY_POLICY_FILE='' \
+  (cd "$run" && CPA_REQUEST_LOG_DB="$run/requests.sqlite" MANAGEMENT_PASSWORD="$MGMT_KEY" CPA_KEY_POLICY_FILE='' CPA_RESPONSES_WS_IDLE_TIMEOUT='' \
     exec "$bin/cpa" --config "$run/config.yaml" >"$run/cpa.log" 2>&1) &
   pids+=($!)
 
@@ -271,7 +275,35 @@ EOF
   expect "no stored header or upstream record contains a full key" not_grep "$CLIENT_KEY|$UPSTREAM_KEY" "$stored"
 
   expect "key policies off: /v0/management/key-policies answers 404 while management answers" management_off
+  smoke_idle "$bin" "$run" "$model"
   smoke_keypolicy "$bin" "$run/kp" "$(cat "$run/mock.port")"
+}
+
+# Idle Responses WebSockets: the proxy above runs without
+# CPA_RESPONSES_WS_IDLE_TIMEOUT; a third proxy runs with it set to 2s.
+smoke_idle() {
+  local bin=$1 dir=$2/idle model=$3 idle_port i
+  mkdir -p "$dir/auths"
+  ws() { "$bin/wsclient" -key "$CLIENT_KEY" -model "$model" "$@"; }
+  expect "without CPA_RESPONSES_WS_IDLE_TIMEOUT, a WebSocket that finished a turn stays open through 6 s of silence" \
+    ws -url "ws://127.0.0.1:$PORT/v1/responses" -expect open -silent 6s
+
+  idle_port=$(free_port) || die "No free local port found for the idle-close proxy."
+  sed -e "s/^  port: $PORT\$/  port: $idle_port/" -e "s|^  auth-dir: .*|  auth-dir: \"$dir/auths\"|" "$2/config.yaml" >"$dir/config.yaml"
+  (cd "$dir" && CPA_RESPONSES_WS_IDLE_TIMEOUT=2s CPA_KEY_POLICY_FILE='' CPA_REQUEST_LOG_DB='' \
+    exec "$bin/cpa" --config "$dir/config.yaml" >"$dir/cpa.log" 2>&1) &
+  pids+=($!)
+  for i in $(seq 1 60); do
+    [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$idle_port/healthz" || true) == 200 ]] && break
+    sleep 1
+  done
+  local url=ws://127.0.0.1:$idle_port/v1/responses
+  expect "with CPA_RESPONSES_WS_IDLE_TIMEOUT=2s, a WebSocket silent after one turn gets close 1000 \"idle timeout\" 2-5 s after it" \
+    ws -url "$url" -expect close -min 2s -max 5s
+  expect "with 2s, a client sending a turn every 1 s for 6 s keeps its socket open and every turn completes" \
+    ws -url "$url" -turns 7 -every 1s -expect open -silent 0s
+  expect "with 2s, a turn whose upstream answers after 4 s completes without a close, and the close follows 2-5 s after it" \
+    ws -url "$url" -input verify-slow -min-turn 4s -expect close -min 2s -max 5s
 }
 
 management_off() {
