@@ -298,6 +298,8 @@ smoke_idle() {
     sleep 1
   done
   local url=ws://127.0.0.1:$idle_port/v1/responses
+  expect "with 2s, CPA logs the idle-close setting once, in its own log format, and cpa -h does not read it" \
+    idle_setting_logged "$bin" "$dir"
   expect "with CPA_RESPONSES_WS_IDLE_TIMEOUT=2s, a WebSocket silent after one turn gets close 1000 \"idle timeout\" 2-5 s after it" \
     ws -url "$url" -expect close -min 2s -max 5s
   expect "with 2s, a client sending a turn every 1 s for 6 s keeps its socket open and every turn completes" \
@@ -444,6 +446,20 @@ EOF
   # 8. With every client key deleted, CPA authenticates nobody; with key
   # policies on, a request without a key is refused instead of let through.
   expect "after management deletes every client key, a request without a key gets 401 no_client_keys" kp_no_keys_left
+}
+
+# idle_setting_logged <bin> <dir>: the idle proxy's log has exactly one
+# "idle close after 2s" line, in CPA's format ([date time] [...] [info ] ...),
+# and cpa -h with an invalid value prints nothing about the variable.
+idle_setting_logged() {
+  local lines help
+  lines=$(grep 'responses websocket: idle close after 2s' "$2/cpa.log" || true)
+  help=$(CPA_RESPONSES_WS_IDLE_TIMEOUT=abc "$1/cpa" -h 2>&1 || true)
+  echo "idle setting lines: $lines"
+  echo "cpa -h lines naming the variable: $(grep -c CPA_RESPONSES_WS_IDLE_TIMEOUT <<<"$help" || true)"
+  [[ $(grep -c . <<<"$lines") == 1 ]] &&
+    grep -Eq '^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}\] \[[^]]*\] \[info *\] \[' <<<"$lines" &&
+    ! grep -q CPA_RESPONSES_WS_IDLE_TIMEOUT <<<"$help"
 }
 
 # kp_start starts the key-policy proxy and waits until it answers /healthz.

@@ -9,7 +9,7 @@
 // user text; a close or error event during a turn, or a turn faster than
 // -min-turn, fails it. Then, with
 // -expect close, it waits for a close frame with code 1000 and reason
-// "idle timeout" between -min and -max after the last turn ended; with
+// "idle timeout" between -min (less 50 ms) and -max after the last turn ended; with
 // -expect open, it stays silent for -silent, fails on any close or message,
 // and runs one more turn to show the socket still works.
 package main
@@ -25,6 +25,10 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 )
+
+// closeTolerance absorbs the gap between the server restarting its timer after
+// a turn and this client reading response.completed, as the unit tests do.
+const closeTolerance = 50 * time.Millisecond
 
 // frame is one read from the socket: a message, or the error that ended it.
 type frame struct {
@@ -100,7 +104,7 @@ func run(url, key, model string, turns int, every time.Duration, input string, m
 			if closeErr.Code != websocket.CloseNormalClosure || closeErr.Text != "idle timeout" {
 				return fmt.Errorf("close is %d %q, want 1000 \"idle timeout\"", closeErr.Code, closeErr.Text)
 			}
-			if after < minWait || after > maxWait {
+			if after < minWait-closeTolerance || after > maxWait {
 				return fmt.Errorf("close came %s after the last turn, want between %s and %s", after, minWait, maxWait)
 			}
 		case <-time.After(maxWait + 5*time.Second):
