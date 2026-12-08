@@ -97,13 +97,25 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) DB() *sql.DB { return s.db }
 
 // Insert writes one record in a single transaction.
-func (s *Store) Insert(r *Record) error {
-	head, parts := Split(r.Body)
+func (s *Store) Insert(r *Record) error { return s.InsertBatch([]*Record{r}) }
+
+// InsertBatch writes records in one transaction: all of them are stored, or none.
+func (s *Store) InsertBatch(records []*Record) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	for _, r := range records {
+		if err = insert(tx, r); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func insert(tx *sql.Tx, r *Record) error {
+	head, parts := Split(r.Body)
 	hashes := make([]byte, 0, len(parts)*HashSize)
 	for _, p := range parts {
 		sum := sha256.Sum256(p)
@@ -113,18 +125,18 @@ func (s *Store) Insert(r *Record) error {
 		if errExists := tx.QueryRow("SELECT 1 FROM blobs WHERE hash = ?", h).Scan(&one); errExists == nil {
 			continue
 		}
-		if _, err = tx.Exec("INSERT OR IGNORE INTO blobs (hash, data) VALUES (?, ?)", h, compress(p)); err != nil {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO blobs (hash, data) VALUES (?, ?)", h, compress(p)); err != nil {
 			return fmt.Errorf("insert blob: %w", err)
 		}
 	}
-	_, err = tx.Exec(`INSERT INTO requests (ts, duration_ms, request_id, method, url, status, model, key_hash, headers, body_head, body_parts, response, upstream)
+	_, err := tx.Exec(`INSERT INTO requests (ts, duration_ms, request_id, method, url, status, model, key_hash, headers, body_head, body_parts, response, upstream)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.Time.UTC().Format(time.RFC3339Nano), r.Duration.Milliseconds(), r.RequestID, r.Method, r.URL, r.Status, r.Model, r.KeyHash,
 		compress(r.Headers), compress(head), hashes, compress(r.Response), compress(r.Upstream))
 	if err != nil {
 		return fmt.Errorf("insert request: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // Get returns the stored record with the given id, with the body rebuilt.
