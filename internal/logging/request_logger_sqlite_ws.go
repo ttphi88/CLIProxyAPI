@@ -44,13 +44,13 @@ type websocketTimelineEvent struct {
 
 // splitWebsocketTurns cuts a Responses WebSocket timeline into one record per
 // turn. A turn starts at a websocket.request event and runs until the next one.
-// It trims conn.Response to the events before the first request.
+// It sets conn.Response to the events before the first request. The records
+// keep slices of timeline, so the caller must not change it afterwards.
 func splitWebsocketTurns(conn *reqlogdb.Record, timeline []byte) (turns []*reqlogdb.Record, ok bool) {
 	timeline = bytes.TrimSpace(timeline)
 	if conn == nil || len(timeline) == 0 {
 		return nil, false
 	}
-	timeline = bytes.Clone(timeline) // the records keep slices of it
 	events, err := parseWebsocketTimeline(timeline)
 	if err != nil {
 		log.Warnf("request log: WebSocket timeline of request_id=%s doesn't parse (%v); stored whole on its %s row", conn.RequestID, err, conn.Method)
@@ -79,7 +79,8 @@ func splitWebsocketTurns(conn *reqlogdb.Record, timeline []byte) (turns []*reqlo
 }
 
 // websocketTurnRecord is one turn: the client's frame as the body, the events
-// after it as the response, timed from the frame to the last response event.
+// after it as the response, timed from the frame to the ending event that sets
+// its status, or to its last response event when nothing ends it.
 func websocketTurnRecord(conn *reqlogdb.Record, timeline []byte, request websocketTimelineEvent, after []websocketTimelineEvent) *reqlogdb.Record {
 	r := &reqlogdb.Record{
 		Time:      request.time,
@@ -95,13 +96,11 @@ func websocketTurnRecord(conn *reqlogdb.Record, timeline []byte, request websock
 		r.Response = timeline[after[0].start:after[len(after)-1].end]
 	}
 	for _, ev := range after {
-		if ev.kind != "response" {
+		if ev.kind != "response" || r.Status != 0 {
 			continue
 		}
 		r.Duration = ev.time.Sub(request.time)
-		if r.Status == 0 {
-			r.Status = websocketTurnStatus(ev.payload)
-		}
+		r.Status = websocketTurnStatus(ev.payload)
 	}
 	return r
 }
