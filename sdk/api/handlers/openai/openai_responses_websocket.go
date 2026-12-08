@@ -848,11 +848,14 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		pinnedAuthID = ""
 	}
 
+	idle := newResponsesWebsocketIdleTimer() // fork: idle close
+	defer idle.stop()                        // fork: idle close
 	for {
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
 		var errReadMessage error
+		idle.restart() // fork: idle close
 		select {
 		case message, ok := <-input:
 			if !ok {
@@ -870,6 +873,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 		case <-socketCtx.Done():
 			errReadMessage = context.Cause(socketCtx)
+		case <-idle.expired(): // fork: idle close
+			if len(input) > 0 { // fork: idle close: a queued client message runs instead
+				continue
+			}
+			idle.close(writer, passthroughSessionID, clientIP) // fork: idle close
+			return                                             // fork: idle close
 		}
 		if errReadMessage != nil && errors.Is(errReadMessage, context.Canceled) {
 			return
