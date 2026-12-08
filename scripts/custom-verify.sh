@@ -6,7 +6,8 @@
 #   smoke  Start the real proxy against a local mock upstream with
 #          CPA_REQUEST_LOG_DB set, send requests through it, and read them back
 #          with reqlog: bodies rebuild byte for byte, keys are masked, a failed
-#          request keeps the upstream error. Then start a second proxy with
+#          request keeps the upstream error, and each Responses WebSocket turn
+#          gets its own WS row. Then start a second proxy with
 #          CPA_KEY_POLICY_FILE set and check client-key policies: model lists,
 #          quota reserves (also across a restart), route refusals, key lifecycle
 #          and a missing policy file. Then start a third proxy with
@@ -104,7 +105,8 @@ check() {
     internal/keypolicy sdk/cliproxy/auth/account_gate.go sdk/cliproxy/auth/account_gate_keyreserve_test.go
     sdk/api/handlers/key_policy.go sdk/api/handlers/key_policy_test.go internal/api/server_keypolicy.go
     internal/api/server_keypolicy_test.go internal/api/handlers/management/key_policy_keys.go
-    sdk/api/handlers/openai/openai_responses_websocket_idle.go sdk/api/handlers/openai/openai_responses_websocket_idle_test.go)
+    sdk/api/handlers/openai/openai_responses_websocket_idle.go sdk/api/handlers/openai/openai_responses_websocket_idle_test.go
+    internal/logging/request_logger_sqlite_ws.go internal/logging/request_logger_sqlite_ws_test.go)
   gofmt_clean() {
     local bad
     bad=$(gofmt -l "${fork[@]}")
@@ -171,7 +173,8 @@ smoke() {
   trap cleanup EXIT
   export CGO_ENABLED=1
   if ! { go build -o "$bin/cpa" ./cmd/server && go build -o "$bin/reqlog" ./cmd/reqlog &&
-    go build -o "$bin/mock" ./scripts/verify/mockupstream && go build -o "$bin/wsclient" ./scripts/verify/wsclient; } >>"$OUT/smoke.log" 2>&1; then
+    go build -o "$bin/mock" ./scripts/verify/mockupstream && go build -o "$bin/wsclient" ./scripts/verify/wsclient &&
+    go build -o "$bin/reqrows" ./scripts/verify/reqrows; } >>"$OUT/smoke.log" 2>&1; then
     echo "FAIL smoke: build cpa, reqlog, the mock upstream and the WebSocket client (see $SHOW/smoke.log)"
     failures=$((failures + 1))
     return
@@ -275,8 +278,93 @@ EOF
   expect "no stored header or upstream record contains a full key" not_grep "$CLIENT_KEY|$UPSTREAM_KEY" "$stored"
 
   expect "key policies off: /v0/management/key-policies answers 404 while management answers" management_off
+  smoke_wslog "$bin" "$run" "$model"
   smoke_idle "$bin" "$run" "$model"
   smoke_keypolicy "$bin" "$run/kp" "$(cat "$run/mock.port")"
+}
+
+# WebSocket turn rows: the proxy above runs with request-log: false and
+# CPA_REQUEST_LOG_DB set, as the Manifera CPA does. Each connection must leave
+# its GET row and one WS row per turn.
+smoke_wslog() {
+  local bin=$1 dir=$2/wslog model=$3 rid fid stored=$OUT/wslog-stored.txt
+  mkdir -p "$dir/ok" "$dir/fail"
+  local ws=("$bin/wsclient" -url "ws://127.0.0.1:$PORT/v1/responses" -key "$CLIENT_KEY" -model "$model" -turns 3 -every 0s -expect none)
+  WSL_BIN=$bin WSL_DB=$2/requests.sqlite
+
+  local last
+  last=$("$bin/reqrows" "$WSL_DB" | tail -n 1 | cut -f1) || true
+  expect "a WebSocket client runs 3 turns and closes" "${ws[@]}" -input "wslog turn" -frames "$dir/ok"
+  rid=$(wslog_wait_conn "${last:-0}")
+  wslog_conn_rows "$rid" >"$dir/ok/rows.tsv" || true
+  expect "3 turns leave one GET row and 3 WS rows with the same request_id (${rid:-none})" wslog_shape "$dir/ok/rows.tsv"
+  expect "each WS row's body equals the frame sent for its turn, and its response has exactly that turn's response.completed" \
+    wslog_turns "$dir/ok"
+
+  last=$("$bin/reqrows" "$WSL_DB" | tail -n 1 | cut -f1) || true
+  expect "a WebSocket client runs 2 turns and a third whose upstream answers 400 (the proxy then ends the socket)" \
+    "${ws[@]}" -input "wslog turn" -fail-turn 3 -frames "$dir/fail"
+  fid=$(wslog_wait_conn "${last:-0}")
+  wslog_conn_rows "$fid" >"$dir/fail/rows.tsv" || true
+  expect "the turn whose upstream answered 400 gets a WS row with status 400 or higher, the 2 turns before it 200 (${fid:-none})" \
+    wslog_statuses "$dir/fail/rows.tsv"
+
+  local id
+  for id in $(cut -f1 "$dir/ok/rows.tsv" "$dir/fail/rows.tsv"); do
+    "$bin/reqlog" "$WSL_DB" show "$id" headers
+    "$bin/reqlog" "$WSL_DB" show "$id" request
+    "$bin/reqlog" "$WSL_DB" show "$id" response
+  done >"$stored" 2>&1
+  expect "no stored header, turn body or turn response of the 2 connections contains a full key" \
+    wslog_no_keys "$stored" "$dir/ok/rows.tsv" "$dir/fail/rows.tsv"
+}
+
+# wslog_wait_conn <id>: the request_id of the first GET /v1/responses row after
+# that id; its WS rows are written in the same transaction.
+wslog_wait_conn() {
+  local i rid
+  for i in $(seq 1 50); do
+    rid=$("$WSL_BIN/reqrows" "$WSL_DB" | awk -F'\t' -v after="$1" '$1>after+0 && $3=="GET" && $5=="/v1/responses" {print $2; exit}')
+    [[ -n $rid ]] && { echo "$rid"; return; }
+    sleep 0.2
+  done
+}
+
+# wslog_conn_rows <request_id>: the rows of that connection, none without an id.
+wslog_conn_rows() {
+  [[ -z $1 ]] || "$WSL_BIN/reqrows" "$WSL_DB" | awk -F'\t' -v r="$1" '$2==r'
+}
+
+wslog_shape() {
+  test "$(awk -F'\t' '$3=="GET"' "$1" | wc -l | tr -d ' ')" = 1 && test "$(awk -F'\t' '$3=="WS"' "$1" | wc -l | tr -d ' ')" = 3
+}
+
+# wslog_turns <dir>: turn n's WS row (oldest first) stores turn-n.json and one response.completed.
+wslog_turns() {
+  local n=0 id
+  for id in $(awk -F'\t' '$3=="WS" {print $1}' "$1/rows.tsv"); do
+    n=$((n + 1))
+    "$WSL_BIN/reqlog" "$WSL_DB" show "$id" >"$1/logged-$n.json"
+    "$WSL_BIN/reqlog" "$WSL_DB" show "$id" response >"$1/logged-$n.response"
+    cmp "$1/turn-$n.json" "$1/logged-$n.json" || return 1
+    test "$(grep -c '"type":"response.completed"' "$1/logged-$n.response")" = 1 || { echo "turn $n: response.completed count is not 1"; return 1; }
+  done
+  test "$n" = 3
+}
+
+wslog_statuses() {
+  local statuses
+  statuses=$(awk -F'\t' '$3=="WS" {print $4}' "$1" | paste -sd' ' -)
+  echo "WS row statuses: $statuses"
+  awk -v s="$statuses" 'BEGIN { n = split(s, a, " "); exit !(n == 3 && a[1] == 200 && a[2] == 200 && a[3] >= 400) }'
+}
+
+# wslog_no_keys <stored text> <rows...>: no key in what was stored, and the
+# check read all 8 rows.
+wslog_no_keys() {
+  local stored=$1
+  shift
+  test "$(cat "$@" | wc -l | tr -d ' ')" = 8 && not_grep "$CLIENT_KEY|$UPSTREAM_KEY" "$stored"
 }
 
 # Idle Responses WebSockets: the proxy above runs without
