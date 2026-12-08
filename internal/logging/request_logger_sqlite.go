@@ -27,7 +27,7 @@ const sqliteQueueSize = 32
 // enabled; writes happen on one background goroutine and never block a request.
 type SQLiteRequestLogger struct {
 	store *reqlogdb.Store
-	queue chan *reqlogdb.Record
+	queue chan []*reqlogdb.Record // each batch is written in one transaction
 }
 
 // NewSQLiteRequestLogger opens the database at path and starts the writer.
@@ -36,25 +36,28 @@ func NewSQLiteRequestLogger(path string) (*SQLiteRequestLogger, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &SQLiteRequestLogger{store: store, queue: make(chan *reqlogdb.Record, sqliteQueueSize)}
+	l := &SQLiteRequestLogger{store: store, queue: make(chan []*reqlogdb.Record, sqliteQueueSize)}
 	go l.writer()
 	log.Infof("request log: writing to SQLite database %s", path)
 	return l, nil
 }
 
 func (l *SQLiteRequestLogger) writer() {
-	for r := range l.queue {
-		if err := l.store.Insert(r); err != nil {
-			log.Errorf("request log: %v", err)
+	for batch := range l.queue {
+		if err := l.store.InsertBatch(batch); err != nil {
+			log.Errorf("request log: %v; dropped %d row(s) of %s %s request_id=%s", err, len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
 		}
 	}
 }
 
-func (l *SQLiteRequestLogger) enqueue(r *reqlogdb.Record) {
+func (l *SQLiteRequestLogger) enqueue(r *reqlogdb.Record) { l.enqueueBatch([]*reqlogdb.Record{r}) }
+
+// enqueueBatch queues records that are stored together or not at all.
+func (l *SQLiteRequestLogger) enqueueBatch(batch []*reqlogdb.Record) {
 	select {
-	case l.queue <- r:
+	case l.queue <- batch:
 	default:
-		log.Warnf("request log: writer queue full, dropped %s %s", r.Method, r.URL)
+		log.Warnf("request log: writer queue full, dropped %d row(s) of %s %s request_id=%s", len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
 	}
 }
 
@@ -69,7 +72,12 @@ func (l *SQLiteRequestLogger) LogRequest(url, method string, requestHeaders map[
 	if len(response) == 0 {
 		response = websocketTimeline
 	}
-	l.enqueue(newSQLiteRecord(url, method, requestHeaders, body, statusCode, response, apiRequest, apiResponse, apiWebsocketTimeline, apiResponseErrors, requestID, requestTimestamp))
+	conn := newSQLiteRecord(url, method, requestHeaders, body, statusCode, response, apiRequest, apiResponse, apiWebsocketTimeline, apiResponseErrors, requestID, requestTimestamp)
+	if turns, ok := splitWebsocketTurns(conn, websocketTimeline); ok { // a Responses WebSocket: one row per turn
+		l.enqueueBatch(append([]*reqlogdb.Record{conn}, turns...))
+		return nil
+	}
+	l.enqueue(conn) // not a WebSocket, or a timeline that doesn't parse: stored whole
 	return nil
 }
 
