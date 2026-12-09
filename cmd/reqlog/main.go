@@ -3,10 +3,12 @@
 //	reqlog <db> list [n]                                     latest n requests (default 20)
 //	reqlog <db> show <id> [request|response|upstream|headers] one stored part (default request)
 //	reqlog <db> import <file>                                  load {"request":...,"response":"..."} JSON lines (testing)
+//	reqlog <db> backfill-calls <usage.sqlite>                  copy CPAMP's usage events older than the first calls row
 package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -25,7 +27,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: reqlog <db> list [n] | show <id> [request|response|upstream|headers] | import <file>")
+		return fmt.Errorf("usage: reqlog <db> list [n] | show <id> [request|response|upstream|headers] | import <file> | backfill-calls <usage.sqlite>")
 	}
 	store, err := reqlogdb.Open(args[0])
 	if err != nil {
@@ -105,6 +107,16 @@ func run(args []string) error {
 		}
 		fmt.Println("imported", n)
 		return sc.Err()
+	case "backfill-calls":
+		if len(args) < 3 {
+			return fmt.Errorf("backfill-calls: missing CPAMP's usage.sqlite")
+		}
+		n, errBackfill := backfillCalls(context.Background(), store, args[2])
+		if errBackfill != nil {
+			return errBackfill
+		}
+		fmt.Println("inserted", n)
+		return nil
 	}
 	return fmt.Errorf("unknown command %q", args[1])
 }
