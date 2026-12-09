@@ -1,0 +1,344 @@
+package reqlogapi
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
+	sqlite3 "github.com/mattn/go-sqlite3"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/reqlogdb"
+	log "github.com/sirupsen/logrus"
+)
+
+// Config is read once at startup from the environment.
+type Config struct {
+	Listen         string        // REQLOG_API_LISTEN, default ":8319"
+	BaseURL        string        // REQLOG_API_BASE_URL: the URL agents use, shown in the docs
+	RequestLogPath string        // REQLOG_API_REQUEST_LOG
+	UsagePath      string        // REQLOG_API_USAGE_DB: CPAMP's usage.sqlite, for key names
+	Key            ManagementKey // from the file named by REQLOG_API_KEY_FILE
+	DocsPath       string        // REQLOG_API_DOCS: a docs template for doc evals; empty for the embedded page
+}
+
+// ConfigFromEnv reads Config and fails with the variable's name when one is
+// missing or its file can't be read.
+func ConfigFromEnv() (Config, error) {
+	cfg := Config{
+		Listen:         envOr("REQLOG_API_LISTEN", ":8319"),
+		BaseURL:        strings.TrimSpace(os.Getenv("REQLOG_API_BASE_URL")),
+		RequestLogPath: strings.TrimSpace(os.Getenv("REQLOG_API_REQUEST_LOG")),
+		UsagePath:      strings.TrimSpace(os.Getenv("REQLOG_API_USAGE_DB")),
+		DocsPath:       strings.TrimSpace(os.Getenv("REQLOG_API_DOCS")),
+	}
+	for name, v := range map[string]string{"REQLOG_API_REQUEST_LOG": cfg.RequestLogPath, "REQLOG_API_USAGE_DB": cfg.UsagePath} {
+		if v == "" {
+			return Config{}, fmt.Errorf("%s is not set", name)
+		}
+	}
+	if cfg.BaseURL == "" {
+		_, port, _ := strings.Cut(cfg.Listen, ":")
+		cfg.BaseURL = "http://localhost:" + port
+	}
+	keyFile := strings.TrimSpace(os.Getenv("REQLOG_API_KEY_FILE"))
+	if keyFile == "" {
+		return Config{}, errors.New("REQLOG_API_KEY_FILE is not set")
+	}
+	secret, err := os.ReadFile(keyFile)
+	if err != nil {
+		return Config{}, fmt.Errorf("REQLOG_API_KEY_FILE: %w", err)
+	}
+	if secret = bytes.TrimSpace(secret); len(secret) == 0 {
+		return Config{}, fmt.Errorf("REQLOG_API_KEY_FILE: %s is empty", keyFile)
+	}
+	cfg.Key = ManagementKey{secret: secret}
+	return cfg, nil
+}
+
+func envOr(name, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// Server holds the read-only handles. It keeps them open for its whole life,
+// which also keeps both databases' WAL files present while CPA or CPAMP
+// restarts.
+type Server struct {
+	store        *reqlogdb.Store // decoded parts and rows
+	query        *sql.DB         // agent SQL, through openQueryDB
+	docs         []byte          // rendered once at startup
+	key          ManagementKey
+	queryTimeout time.Duration
+}
+
+// New opens both databases read-only and renders the docs.
+func New(cfg Config) (*Server, error) {
+	if len(cfg.Key.secret) == 0 {
+		return nil, errors.New("no management key")
+	}
+	tmpl := embeddedDocs
+	if cfg.DocsPath != "" {
+		data, err := os.ReadFile(cfg.DocsPath)
+		if err != nil {
+			return nil, fmt.Errorf("REQLOG_API_DOCS: %w", err)
+		}
+		tmpl = string(data)
+	}
+	docs, err := renderDocs(tmpl, cfg.BaseURL, zoneName(), schemaDocs)
+	if err != nil {
+		return nil, err
+	}
+	store, err := reqlogdb.OpenReadOnly(cfg.RequestLogPath)
+	if err != nil {
+		return nil, err
+	}
+	query, err := openQueryDB(cfg.RequestLogPath, cfg.UsagePath)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return &Server{store: store, query: query, docs: docs, key: cfg.Key, queryTimeout: queryTimeout}, nil
+}
+
+// zoneName is the server's time zone for the docs: TZ, or the zone's
+// abbreviation and offset when TZ isn't set.
+func zoneName() string {
+	if tz := strings.TrimSpace(os.Getenv("TZ")); tz != "" {
+		return tz
+	}
+	return time.Now().Format("MST (UTC-07:00)")
+}
+
+// Close closes both databases.
+func (s *Server) Close() error {
+	return errors.Join(s.query.Close(), s.store.Close())
+}
+
+// routes are the key-protected endpoints with the query parameters each one
+// takes; any other parameter is refused.
+var routes = []struct {
+	method, path string
+	params       []string
+	handle       func(*Server, *gin.Context)
+}{
+	{http.MethodPost, "/v1/query", []string{"format"}, (*Server).handleQuery},
+	{http.MethodGet, "/v1/threads/:session_id/turns", []string{"from", "limit", "item_chars"}, (*Server).handleTurns},
+	{http.MethodGet, "/v1/requests/:id/:part", nil, (*Server).handleRequestPart},
+}
+
+// Handler routes:
+//
+//	GET  /                                   docs, no key needed
+//	POST /v1/query                           runQuery
+//	GET  /v1/threads/{session_id}/turns      turns
+//	GET  /v1/requests/{id}/{part}            a decoded part, whole
+//
+// Every path under /v1/ needs the key, also one that doesn't exist.
+func (s *Server) Handler() http.Handler {
+	gin.SetMode(gin.ReleaseMode)
+	api := gin.New()
+	api.Use(gin.CustomRecovery(func(c *gin.Context, err any) {
+		log.Errorf("reqlog-api: %s %s panicked: %v", c.Request.Method, c.Request.URL.Path, err)
+		abort(c, http.StatusInternalServerError, APIError{Error: "internal error"})
+	}))
+	for _, r := range routes {
+		api.Handle(r.method, r.path, allowParams(r.params), func(c *gin.Context) { r.handle(s, c) })
+	}
+	api.NoRoute(func(c *gin.Context) {
+		abort(c, http.StatusNotFound, APIError{Error: "no such endpoint: " + c.Request.Method + " " + c.Request.URL.Path, Hint: "The endpoints are listed at GET /."})
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/v1/", requireKey(s.key, api))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			writeError(w, http.StatusNotFound, APIError{Error: "no such endpoint: " + r.Method + " " + r.URL.Path, Hint: "The endpoints are listed at GET /."})
+			return
+		}
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		_, _ = w.Write(s.docs)
+	})
+	return mux
+}
+
+func allowParams(names []string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		for name := range c.Request.URL.Query() {
+			if !slices.Contains(names, name) {
+				hint := "This endpoint takes no query parameters."
+				if len(names) > 0 {
+					hint = "This endpoint takes: " + strings.Join(names, ", ") + "."
+				}
+				abort(c, http.StatusBadRequest, APIError{Error: "unknown parameter " + name, Hint: hint})
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleQuery(c *gin.Context) {
+	f := QueryFormat(c.DefaultQuery("format", string(FormatJSON)))
+	if f != FormatJSON && f != FormatCSV {
+		abort(c, http.StatusBadRequest, APIError{Error: "unknown format " + string(f), Hint: "Use format=json or format=csv."})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxSQLBytes+1))
+	if err != nil {
+		abort(c, http.StatusBadRequest, APIError{Error: "read the body: " + err.Error()})
+		return
+	}
+	if len(body) > maxSQLBytes {
+		abort(c, http.StatusBadRequest, APIError{Error: "the statement is longer than 64 KiB"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), s.queryTimeout)
+	defer cancel()
+	var out bytes.Buffer
+	if err = runQuery(ctx, s.query, string(body), f, &out); err != nil {
+		s.queryFailed(c, ctx, err)
+		return
+	}
+	contentType := "application/json"
+	if f == FormatCSV {
+		contentType = "text/csv; charset=utf-8"
+	}
+	c.Data(http.StatusOK, contentType, out.Bytes())
+}
+
+// queryFailed answers a failed query: 504 past the deadline, 400 for SQL that
+// SQLite or the guard refused, 500 otherwise.
+func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		abort(c, http.StatusGatewayTimeout, APIError{
+			Error: fmt.Sprintf("the query ran longer than %s and was stopped", s.queryTimeout),
+			Hint:  "Narrow it with a time range on ts, such as ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days'), and aggregate with GROUP BY.",
+		})
+		return
+	}
+	var sqlErr sqlite3.Error
+	switch {
+	case errors.Is(err, errNotOneStatement):
+		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "Send one SELECT statement as the body."})
+	case errors.As(err, &sqlErr):
+		hint := "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%SZ', ...), not datetime()."
+		if sqlErr.Code == sqlite3.ErrAuth {
+			hint = "Only one SELECT over calls, threads, keys and requests is allowed; see GET /. count(*) of a WITH table is refused too: count one of its columns instead, such as count(model)."
+		}
+		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: hint})
+	default:
+		log.Errorf("reqlog-api: query failed: %v", err)
+		abort(c, http.StatusInternalServerError, APIError{Error: err.Error()})
+	}
+}
+
+func (s *Server) handleTurns(c *gin.Context) {
+	req := TurnsRequest{Session: SessionID(c.Param("session_id"))}
+	var ok bool
+	if req.From, ok = intParam(c, "from", 1, 1, 1<<30); !ok {
+		return
+	}
+	if req.Limit, ok = intParam(c, "limit", defaultTurnLimit, 1, maxTurnLimit); !ok {
+		return
+	}
+	if req.ItemChars, ok = intParam(c, "item_chars", defaultItemChars, 1, maxItemChars); !ok {
+		return
+	}
+	page, err := s.turns(c.Request.Context(), req)
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	writeJSON(c, page)
+}
+
+func intParam(c *gin.Context, name string, fallback, lo, hi int) (int, bool) {
+	raw, set := c.GetQuery(name)
+	if !set {
+		return fallback, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lo || n > hi {
+		abort(c, http.StatusBadRequest, APIError{Error: fmt.Sprintf("%s=%q is not a number from %d to %d", name, raw, lo, hi)})
+		return 0, false
+	}
+	return n, true
+}
+
+func (s *Server) handleRequestPart(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		abort(c, http.StatusBadRequest, APIError{Error: "id " + c.Param("id") + " is not a number", Hint: "Use requests.id."})
+		return
+	}
+	part := Part(c.Param("part"))
+	if !slices.Contains([]Part{PartRequest, PartResponse, PartUpstream, PartHeaders}, part) {
+		abort(c, http.StatusBadRequest, APIError{Error: "unknown part " + string(part), Hint: "The parts are request, response, upstream and headers."})
+		return
+	}
+	rec, err := s.store.Get(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		abort(c, http.StatusNotFound, APIError{Error: fmt.Sprintf("no request row %d", id)})
+		return
+	}
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	data := map[Part][]byte{PartRequest: rec.Body, PartResponse: rec.Response, PartUpstream: rec.Upstream, PartHeaders: rec.Headers}[part]
+	if len(data) == 0 {
+		abort(c, http.StatusNotFound, APIError{Error: fmt.Sprintf("request row %d has no %s part", id, part),
+			Hint: "upstream is stored only for failed requests."})
+		return
+	}
+	c.Data(http.StatusOK, "application/octet-stream", data)
+}
+
+// httpError is a failure with the status and body the client gets.
+type httpError struct {
+	status int
+	body   APIError
+}
+
+func (e *httpError) Error() string { return e.body.Error }
+
+func (s *Server) fail(c *gin.Context, err error) {
+	var he *httpError
+	if errors.As(err, &he) {
+		abort(c, he.status, he.body)
+		return
+	}
+	log.Errorf("reqlog-api: %s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+	abort(c, http.StatusInternalServerError, APIError{Error: err.Error()})
+}
+
+func abort(c *gin.Context, status int, body APIError) {
+	c.Abort()
+	writeError(c.Writer, status, body)
+}
+
+func writeJSON(c *gin.Context, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		abort(c, http.StatusInternalServerError, APIError{Error: err.Error()})
+		return
+	}
+	c.Data(http.StatusOK, "application/json", data)
+}
+
+func writeError(w http.ResponseWriter, status int, body APIError) {
+	data, _ := json.Marshal(body)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
