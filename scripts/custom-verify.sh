@@ -14,8 +14,9 @@
 #          CPA_RESPONSES_WS_IDLE_TIMEOUT=2s and check that it closes silent
 #          Responses WebSockets, and only those. Last, generate the synthetic
 #          fixture into a read-only folder and check reqlog-api on it: docs,
-#          the key check, the SQL guard, row caps, thread turns and stored
-#          parts, and that it wrote nothing. No accounts or network needed.
+#          the SQL guard, row caps, thread turns and stored parts, that it
+#          wrote nothing, and that it refuses the old key file. No accounts or
+#          network needed.
 #
 # Prints one PASS or FAIL line per check and ends with "RESULT: PASS" or
 # "RESULT: FAIL" and the evidence folder; exit code 0 means every check passed.
@@ -36,7 +37,6 @@ KP_GUEST=verify-kp-guest         # kp-model-x only
 KP_RESERVE=verify-kp-reserve     # both models, 20% weekly reserve
 KP_ROT_OLD=verify-kp-rotate-old  # created, rotated and deleted through management
 KP_ROT_NEW=verify-kp-rotate-new
-API_KEY=verify-reqlog-api-key    # reqlog-api's management key
 API_TZ=Asia/Bangkok              # east of UTC: a local day differs from the UTC day
 failures=0
 pids=()
@@ -343,10 +343,9 @@ smoke_api() {
   fi
   fixture_sums >"$dir/fixture.before"
   chmod -R a-w "$API_FIX"
-  printf '%s\n' "$API_KEY" >"$dir/api.key"
   API_PORT=$(free_port) || die "No free local port found for reqlog-api."
   API=http://127.0.0.1:$API_PORT
-  (TZ=$API_TZ REQLOG_API_LISTEN=127.0.0.1:$API_PORT REQLOG_API_BASE_URL=$API REQLOG_API_KEY_FILE=$dir/api.key \
+  (TZ=$API_TZ REQLOG_API_LISTEN=127.0.0.1:$API_PORT REQLOG_API_BASE_URL=$API \
     REQLOG_API_REQUEST_LOG=$API_FIX/reqlog/requests.sqlite REQLOG_API_USAGE_DB=$API_FIX/cpamp/usage.sqlite \
     exec "$bin/reqlog-api" >"$dir/api.log" 2>&1) &
   API_PID=$!
@@ -365,14 +364,13 @@ smoke_api() {
   fi
   expect "reqlog-api: GET / answers 200 without a key and names every table and column, the base URL and the time zone, with no {{" api_docs
   expect "reqlog-api: the docs' chart example as CSV returns exactly the fixture's expected CSV" api_chart
-  expect "reqlog-api: blobs, sqlite_master, CPAMP tables besides api_key_aliases, writes, PRAGMA, ATTACH and two statements get 400, and requests' content columns read NULL" \
+  expect "reqlog-api: blobs, sqlite_master, CPAMP tables also through a USING or NATURAL join, writes, PRAGMA, ATTACH and two statements get 400, and requests' content columns read NULL" \
     api_refusals
   expect "reqlog-api: a 600-row query returns 500 rows and truncated as JSON, all 600 as CSV" api_caps
   expect "reqlog-api: turns 2-4 of the fixture's WebSocket thread pair with its WS rows, with total, next, items cut at 40 characters and gap kinds tool and user" \
     api_turns
   expect "reqlog-api: GET /v1/requests/{id}/request returns the stored body byte for byte; an unknown part gives 400, an unknown id 404" api_parts
-  expect "reqlog-api: every /v1/ route answers 401 with a JSON error without a key and with a wrong one, and the key appears in no answer and not in its log" \
-    api_auth
+  expect "reqlog-api refuses to start while REQLOG_API_KEY_FILE is set" api_no_key_file
   local alive=0
   kill -0 "$API_PID" 2>/dev/null && alive=1
   kill "$API_PID" 2>/dev/null || true
@@ -394,12 +392,12 @@ sha256_file() {
 
 # api_q <name> <format> <statement>: POST a query, save the answer to api-<name>.out, print the status.
 api_q() {
-  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" --data-binary "$3" "$API/v1/query?format=$2"
+  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' --data-binary "$3" "$API/v1/query?format=$2"
 }
 
-# api_get <name> <path> [key]: GET with the key (or the one given), save the answer, print the status.
+# api_get <name> <path>: GET, save the answer, print the status.
 api_get() {
-  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' -H "Authorization: Bearer ${3-$API_KEY}" "$API$2"
+  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' "$API$2"
 }
 
 api_docs() {
@@ -419,7 +417,7 @@ api_docs() {
 api_chart() {
   sed -n "/<<'SQL'\$/,/^SQL\$/p" "$API_DIR/docs.md" | sed '1d;$d' >"$API_DIR/chart.sql"
   test -s "$API_DIR/chart.sql" || { echo "no chart example in the docs"; return 1; }
-  test "$(curl -sS -o "$API_DIR/chart.csv" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" \
+  test "$(curl -sS -o "$API_DIR/chart.csv" -w '%{http_code}' \
     --data-binary @"$API_DIR/chart.sql" "$API/v1/query?format=csv")" = 200 || return 1
   cat "$API_DIR/chart.csv"
   cmp "$API_FIX/expected/chart.csv" "$API_DIR/chart.csv"
@@ -438,6 +436,9 @@ SELECT count(*) FROM blobs
 SELECT name, sql FROM sqlite_master
 SELECT * FROM cpamp.usage_events
 SELECT * FROM cpamp.settings
+SELECT * FROM api_key_aliases
+SELECT key, value FROM (SELECT NULL AS key, NULL AS value WHERE 0) g FULL JOIN settings USING (key, value)
+SELECT * FROM (SELECT NULL AS key, NULL AS value WHERE 0) g NATURAL FULL JOIN settings
 DELETE FROM calls
 INSERT INTO calls (ts) VALUES ('x')
 CREATE TABLE x (a)
@@ -480,20 +481,17 @@ api_parts() {
     test "$(api_get part-bad "/v1/requests/$id/bogus")" = 400 && test "$(api_get part-none /v1/requests/99999999/request)" = 404
 }
 
-api_auth() {
-  local target key n=0 code
-  for target in "POST /v1/query" "GET /v1/threads/x/turns" "GET /v1/requests/1/request" "GET /v1/no-such-route"; do
-    for key in none wrong; do
-      n=$((n + 1))
-      local args=(-sS -o "$API_DIR/api-auth-$n.out" -w '%{http_code}' -X "${target%% *}")
-      [[ $key == none ]] || args+=(-H "Authorization: Bearer wrong-$API_KEY")
-      [[ $target != POST* ]] || args+=(--data-binary 'SELECT 1')
-      code=$(curl "${args[@]}" "$API${target#* }")
-      echo "$target, $key key: $code $(cat "$API_DIR/api-auth-$n.out")"
-      test "$code" = 401 && grep -q '^{"error":"' "$API_DIR/api-auth-$n.out" || return 1
-    done
-  done
-  ! grep -rlF -- "$API_KEY" "$API_DIR"/api-*.out "$API_DIR/api.log" "$API_DIR/docs.md"
+# The databases don't exist, so a reqlog-api that ignored the variable would
+# also exit, with an error that doesn't name it, instead of serving.
+api_no_key_file() {
+  local out
+  if out=$(REQLOG_API_KEY_FILE=/dev/null REQLOG_API_LISTEN=127.0.0.1:0 REQLOG_API_REQUEST_LOG=$API_DIR/missing.sqlite \
+    REQLOG_API_USAGE_DB=$API_DIR/missing.sqlite "$API_BIN/reqlog-api" 2>&1); then
+    echo "reqlog-api started and exited 0: $out"
+    return 1
+  fi
+  echo "$out"
+  grep -q REQLOG_API_KEY_FILE <<<"$out"
 }
 
 api_untouched() {

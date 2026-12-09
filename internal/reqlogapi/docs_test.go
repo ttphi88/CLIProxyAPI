@@ -139,40 +139,24 @@ func TestDocsEndpointsExist(t *testing.T) {
 		if c.method == http.MethodPost {
 			body = "SELECT 1"
 		}
-		code, resp := do(t, h, c.method, target, testKey, body)
+		code, resp := do(t, h, c.method, target, body)
 		if code != http.StatusOK {
 			t.Errorf("documented %s %s: %d %.300s", c.method, target, code, resp)
 		}
 	}
 }
 
-// Every /v1/ route answers 401 with a JSON error without the key and with a
-// wrong one, and the key appears in no answer.
-func TestV1NeedsTheKey(t *testing.T) {
-	srv, exp := newTestServer(t)
-	h := srv.Handler()
-	targets := []struct{ method, path string }{
-		{http.MethodPost, "/v1/query"},
-		{http.MethodGet, "/v1/threads/" + exp.WSSession + "/turns"},
-		{http.MethodGet, fmt.Sprintf("/v1/requests/%d/request", exp.RequestRow)},
-		{http.MethodGet, "/v1/no-such-route"},
+// ConfigFromEnv refuses to start while REQLOG_API_KEY_FILE is set: the API no
+// longer checks a key, and a deployment that relied on one must notice.
+func TestConfigRefusesKeyFile(t *testing.T) {
+	t.Setenv("REQLOG_API_REQUEST_LOG", "requests.sqlite")
+	t.Setenv("REQLOG_API_USAGE_DB", "usage.sqlite")
+	if _, err := ConfigFromEnv(); err != nil {
+		t.Fatalf("without REQLOG_API_KEY_FILE: %v", err)
 	}
-	for _, target := range targets {
-		for _, key := range []string{"", "wrong-" + testKey} {
-			code, body := do(t, h, target.method, target.path, key, "SELECT 1")
-			if code != http.StatusUnauthorized || !strings.HasPrefix(body, `{"error":"`) {
-				t.Errorf("%s %s with key %q: %d %s, want 401 with an error", target.method, target.path, key, code, body)
-			}
-			if strings.Contains(body, testKey) {
-				t.Errorf("%s %s: the answer contains the key", target.method, target.path)
-			}
-		}
-	}
-	if code, _ := do(t, h, http.MethodGet, "/", "", ""); code != http.StatusOK {
-		t.Errorf("GET / without a key: %d, want 200", code)
-	}
-	if s := fmt.Sprintf("%v %+v %#v", srv.key, Config{Key: srv.key}, srv.key); strings.Contains(s, testKey) {
-		t.Errorf("formatting the key prints it: %s", s)
+	t.Setenv("REQLOG_API_KEY_FILE", "/run/secrets/key")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "REQLOG_API_KEY_FILE") {
+		t.Fatalf("with REQLOG_API_KEY_FILE: %v, want an error naming it", err)
 	}
 }
 

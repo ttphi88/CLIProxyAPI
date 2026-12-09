@@ -315,7 +315,7 @@ func TestTurnsReadOnlyWhatTheyShow(t *testing.T) {
 		}
 	}
 	h := srv.Handler()
-	if code, body := do(t, h, http.MethodGet, fmt.Sprintf("/v1/requests/%d/response", exp.RequestRow), testKey, ""); code != http.StatusOK {
+	if code, body := do(t, h, http.MethodGet, fmt.Sprintf("/v1/requests/%d/response", exp.RequestRow), ""); code != http.StatusOK {
 		t.Errorf("response part without the tools part: %d %.200s", code, body)
 	}
 }
@@ -330,7 +330,7 @@ func TestTurnsAndPartsHaveADeadline(t *testing.T) {
 		fmt.Sprintf("/v1/requests/%d/request", exp.RequestRow),
 		fmt.Sprintf("/v1/requests/%d/response", exp.RequestRow),
 	} {
-		code, body := do(t, h, http.MethodGet, target, testKey, "")
+		code, body := do(t, h, http.MethodGet, target, "")
 		if code != http.StatusGatewayTimeout || !strings.Contains(body, `"error"`) {
 			t.Errorf("%s past the deadline: %d %.200s, want 504 with an error", target, code, body)
 		}

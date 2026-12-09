@@ -27,7 +27,7 @@ type ColumnDoc struct {
 	Meaning string
 }
 
-const hiddenColumnMeaning = "Always NULL in SQL. Read it decoded with `GET /v1/requests/{id}/%s`."
+const hiddenColumnMeaning = "NULL in SQL. Read it decoded with `GET /v1/requests/{id}/%s`."
 
 // schemaDocs is the schema section of the docs, in the order shown: calls,
 // threads, keys, requests.

@@ -171,10 +171,10 @@ func TestSchemaLeavesKeysAndThreadsToTheAPIViews(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	var n int
-	if err = s.DB().QueryRow("SELECT count(name) FROM sqlite_master WHERE lower(name) IN ('keys', 'threads')").Scan(&n); err != nil {
+	if err = s.DB().QueryRow("SELECT count(name) FROM sqlite_master WHERE lower(name) IN ('keys', 'threads', 'json_each')").Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
-		t.Fatalf("the request log has %d objects named keys or threads; reqlogapi's guard would let SQL read them", n)
+		t.Fatalf("the request log has %d objects named keys, threads or json_each; reqlogapi's guard would let SQL read them", n)
 	}
 }

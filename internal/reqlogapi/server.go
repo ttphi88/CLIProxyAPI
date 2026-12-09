@@ -22,20 +22,27 @@ import (
 )
 
 // Config is read once at startup from the environment.
+//
+// The API has no authentication. Whoever reaches the listener reads every
+// stored request, so publish it only on 127.0.0.1 and in front of access
+// control, such as a Tailscale Service whose grant names the allowed users.
 type Config struct {
-	Listen         string        // REQLOG_API_LISTEN, default ":8319"
-	BaseURL        string        // REQLOG_API_BASE_URL: the URL agents use, shown in the docs
-	RequestLogPath string        // REQLOG_API_REQUEST_LOG
-	UsagePath      string        // REQLOG_API_USAGE_DB: CPAMP's usage.sqlite, for key names
-	Key            ManagementKey // from the file named by REQLOG_API_KEY_FILE
-	DocsPath       string        // REQLOG_API_DOCS: a docs template for doc evals; empty for the embedded page
+	Listen         string // REQLOG_API_LISTEN, default "127.0.0.1:8319"; a container sets ":8319"
+	BaseURL        string // REQLOG_API_BASE_URL: the URL agents use, shown in the docs
+	RequestLogPath string // REQLOG_API_REQUEST_LOG
+	UsagePath      string // REQLOG_API_USAGE_DB: CPAMP's usage.sqlite, for key names
+	DocsPath       string // REQLOG_API_DOCS: a docs template for doc evals; empty for the embedded page
 }
 
 // ConfigFromEnv reads Config and fails with the variable's name when one is
-// missing or its file can't be read.
+// missing. It also fails while REQLOG_API_KEY_FILE is set, so a deployment
+// that relied on the old management key check doesn't lose it unnoticed.
 func ConfigFromEnv() (Config, error) {
+	if os.Getenv("REQLOG_API_KEY_FILE") != "" {
+		return Config{}, errors.New("REQLOG_API_KEY_FILE is set, but reqlog-api no longer checks a key: limit who reaches its port, such as with a Tailscale grant, then remove the variable")
+	}
 	cfg := Config{
-		Listen:         envOr("REQLOG_API_LISTEN", ":8319"),
+		Listen:         envOr("REQLOG_API_LISTEN", "127.0.0.1:8319"),
 		BaseURL:        strings.TrimSpace(os.Getenv("REQLOG_API_BASE_URL")),
 		RequestLogPath: strings.TrimSpace(os.Getenv("REQLOG_API_REQUEST_LOG")),
 		UsagePath:      strings.TrimSpace(os.Getenv("REQLOG_API_USAGE_DB")),
@@ -50,18 +57,6 @@ func ConfigFromEnv() (Config, error) {
 		_, port, _ := strings.Cut(cfg.Listen, ":")
 		cfg.BaseURL = "http://localhost:" + port
 	}
-	keyFile := strings.TrimSpace(os.Getenv("REQLOG_API_KEY_FILE"))
-	if keyFile == "" {
-		return Config{}, errors.New("REQLOG_API_KEY_FILE is not set")
-	}
-	secret, err := os.ReadFile(keyFile)
-	if err != nil {
-		return Config{}, fmt.Errorf("REQLOG_API_KEY_FILE: %w", err)
-	}
-	if secret = bytes.TrimSpace(secret); len(secret) == 0 {
-		return Config{}, fmt.Errorf("REQLOG_API_KEY_FILE: %s is empty", keyFile)
-	}
-	cfg.Key = ManagementKey{secret: secret}
 	return cfg, nil
 }
 
@@ -77,17 +72,14 @@ func envOr(name, fallback string) string {
 // restarts.
 type Server struct {
 	store        *reqlogdb.Store // decoded parts and rows
+	names        *keyNames       // CPAMP's key names, for the keys view
 	query        *sql.DB         // agent SQL, through openQueryDB
 	docs         []byte          // rendered once at startup
-	key          ManagementKey
 	queryTimeout time.Duration
 }
 
 // New opens both databases read-only and renders the docs.
 func New(cfg Config) (*Server, error) {
-	if len(cfg.Key.secret) == 0 {
-		return nil, errors.New("no management key")
-	}
 	tmpl := embeddedDocs
 	if cfg.DocsPath != "" {
 		data, err := os.ReadFile(cfg.DocsPath)
@@ -104,12 +96,18 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	query, err := openQueryDB(cfg.RequestLogPath, cfg.UsagePath)
+	names, err := openKeyNames(cfg.UsagePath)
 	if err != nil {
 		_ = store.Close()
 		return nil, err
 	}
-	return &Server{store: store, query: query, docs: docs, key: cfg.Key, queryTimeout: queryTimeout}, nil
+	query, err := openQueryDB(cfg.RequestLogPath, names)
+	if err != nil {
+		_ = names.Close()
+		_ = store.Close()
+		return nil, err
+	}
+	return &Server{store: store, names: names, query: query, docs: docs, queryTimeout: queryTimeout}, nil
 }
 
 // zoneName is the server's time zone for the docs: TZ, or the zone's
@@ -123,11 +121,11 @@ func zoneName() string {
 
 // Close closes both databases.
 func (s *Server) Close() error {
-	return errors.Join(s.query.Close(), s.store.Close())
+	return errors.Join(s.query.Close(), s.names.Close(), s.store.Close())
 }
 
-// routes are the key-protected endpoints with the query parameters each one
-// takes; any other parameter is refused.
+// routes are the /v1/ endpoints with the query parameters each one takes; any
+// other parameter is refused.
 var routes = []struct {
 	method, path string
 	params       []string
@@ -140,12 +138,10 @@ var routes = []struct {
 
 // Handler routes:
 //
-//	GET  /                                   docs, no key needed
+//	GET  /                                   docs
 //	POST /v1/query                           runQuery
 //	GET  /v1/threads/{session_id}/turns      turns
 //	GET  /v1/requests/{id}/{part}            a decoded part, whole
-//
-// Every path under /v1/ needs the key, also one that doesn't exist.
 func (s *Server) Handler() http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	api := gin.New()
@@ -160,7 +156,7 @@ func (s *Server) Handler() http.Handler {
 		abort(c, http.StatusNotFound, APIError{Error: "no such endpoint: " + c.Request.Method + " " + c.Request.URL.Path, Hint: "The endpoints are listed at GET /."})
 	})
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", requireKey(s.key, api))
+	mux.Handle("/v1/", api)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 			writeError(w, http.StatusNotFound, APIError{Error: "no such endpoint: " + r.Method + " " + r.URL.Path, Hint: "The endpoints are listed at GET /."})
@@ -229,24 +225,20 @@ const (
 )
 
 // refusalHint explains a refusal by the authorizer. SQLite names a refused
-// read "access to <database>.<table>.<column> is prohibited"; a refused
-// statement, or count(*) of a WITH table, is only "not authorized".
+// read "access to <table>.<column> is prohibited"; a refused statement, or
+// count(*) of a WITH table, is only "not authorized".
 func refusalHint(msg string) string {
 	name, hasPrefix := strings.CutPrefix(msg, "access to ")
 	name, hasSuffix := strings.CutSuffix(name, " is prohibited")
 	if !hasPrefix || !hasSuffix {
 		return statementHint
 	}
-	database, rest, _ := strings.Cut(name, ".")
-	table, _, _ := strings.Cut(rest, ".")
-	if readableTables[table] == "temp" {
-		return fmt.Sprintf("SQLite reported the view %s in database %s, which it does for a GROUP BY alias of a view column in some joins. Group by the column itself, such as k.name or t.models, instead of its alias.", table, database)
-	}
 	return fmt.Sprintf("SQL can't read %s. It can read calls, requests, keys and threads, as GET / describes. Read request content with the turns endpoint or /v1/requests/{id}/{part}.", name)
 }
 
-// queryFailed answers a failed query: 504 past the deadline, 400 for SQL that
-// SQLite or the guard refused, 500 otherwise.
+// queryFailed answers a failed query: 504 past the deadline, 503 when
+// key_names() can't read CPAMP, 400 for SQL that SQLite or the guard refused,
+// 500 otherwise.
 func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		abort(c, http.StatusGatewayTimeout, APIError{
@@ -259,6 +251,10 @@ func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 	switch {
 	case errors.Is(err, errNotOneStatement):
 		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "Send one SELECT statement as the body."})
+	case strings.Contains(err.Error(), keyNamesFailed):
+		log.Errorf("reqlog-api: %v", err)
+		abort(c, http.StatusServiceUnavailable, APIError{Error: err.Error(),
+			Hint: "The key names can't be read right now, and the statement is fine. Retry in a minute, or query without the keys view."})
 	case errors.Is(err, errTooManyColumns):
 		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "A result is limited to 64 columns. Select the columns you need instead of *, or split the query."})
 	case errors.As(err, &sqlErr):
