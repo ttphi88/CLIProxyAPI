@@ -205,13 +205,17 @@ func (s *Server) handleQuery(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), s.queryTimeout)
 	defer cancel()
 	var out bytes.Buffer
-	if err = runQuery(ctx, s.query, string(body), f, &out); err != nil {
+	truncated, err := runQuery(ctx, s.query, string(body), f, &out)
+	if err != nil {
 		s.queryFailed(c, ctx, err)
 		return
 	}
 	contentType := "application/json"
 	if f == FormatCSV {
 		contentType = "text/csv; charset=utf-8"
+	}
+	if truncated {
+		c.Header("X-Truncated", "true")
 	}
 	c.Data(http.StatusOK, contentType, out.Bytes())
 }
@@ -232,8 +236,11 @@ func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "Send one SELECT statement as the body."})
 	case errors.As(err, &sqlErr):
 		hint := "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%SZ', ...), not datetime()."
-		if sqlErr.Code == sqlite3.ErrAuth {
-			hint = "Only one SELECT over calls, threads, keys and requests is allowed; see GET /. count(*) of a WITH table is refused too: count one of its columns instead, such as count(model)."
+		switch sqlErr.Code {
+		case sqlite3.ErrAuth:
+			hint = "Only one SELECT over calls, threads, keys and requests is allowed; see GET /. count(*) of a grouped, recursive or MATERIALIZED WITH table is refused too (a plain one works): use count(<column>) instead, such as count(model)."
+		case sqlite3.ErrTooBig:
+			hint = "A string or blob in a query is limited to 256 KiB. Aggregate in SQL, or read content with the turns endpoint or /v1/requests/{id}/{part}."
 		}
 		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: hint})
 	default:
@@ -254,9 +261,11 @@ func (s *Server) handleTurns(c *gin.Context) {
 	if req.ItemChars, ok = intParam(c, "item_chars", defaultItemChars, 1, maxItemChars); !ok {
 		return
 	}
-	page, err := s.turns(c.Request.Context(), req)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), s.queryTimeout)
+	defer cancel()
+	page, err := s.turns(ctx, req)
 	if err != nil {
-		s.fail(c, err)
+		s.failBefore(c, ctx, err)
 		return
 	}
 	writeJSON(c, page)
@@ -286,16 +295,22 @@ func (s *Server) handleRequestPart(c *gin.Context) {
 		abort(c, http.StatusBadRequest, APIError{Error: "unknown part " + string(part), Hint: "The parts are request, response, upstream and headers."})
 		return
 	}
-	rec, err := s.store.Get(id)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), s.queryTimeout)
+	defer cancel()
+	var data []byte
+	if part == PartRequest {
+		data, err = s.store.Body(ctx, id)
+	} else {
+		data, err = s.store.Content(ctx, id, string(part)) // the other parts are the columns of the same name
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		abort(c, http.StatusNotFound, APIError{Error: fmt.Sprintf("no request row %d", id)})
 		return
 	}
 	if err != nil {
-		s.fail(c, err)
+		s.failBefore(c, ctx, err)
 		return
 	}
-	data := map[Part][]byte{PartRequest: rec.Body, PartResponse: rec.Response, PartUpstream: rec.Upstream, PartHeaders: rec.Headers}[part]
 	if len(data) == 0 {
 		abort(c, http.StatusNotFound, APIError{Error: fmt.Sprintf("request row %d has no %s part", id, part),
 			Hint: "upstream is stored only for failed requests."})
@@ -311,6 +326,18 @@ type httpError struct {
 }
 
 func (e *httpError) Error() string { return e.body.Error }
+
+// failBefore answers err like fail, or 504 when ctx passed its deadline.
+func (s *Server) failBefore(c *gin.Context, ctx context.Context, err error) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		abort(c, http.StatusGatewayTimeout, APIError{
+			Error: fmt.Sprintf("the request ran longer than %s and was stopped", s.queryTimeout),
+			Hint:  "For turns, ask for fewer with limit.",
+		})
+		return
+	}
+	s.fail(c, err)
+}
 
 func (s *Server) fail(c *gin.Context, err error) {
 	var he *httpError

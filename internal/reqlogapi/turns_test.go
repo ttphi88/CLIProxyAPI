@@ -2,8 +2,12 @@ package reqlogapi
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +44,22 @@ func TestPairRows(t *testing.T) {
 		{"none", "2026-12-09T10:00:09.000Z", 0},
 		{"", "2026-12-09T10:00:09.000Z", 0},
 	}
+	// calls.ts keeps milliseconds and requests.ts keeps more: a call stored at
+	// .592Z that started at .592719 pairs with its row at .592419.
+	rows = append(rows, rowMeta{ID: 7, RequestID: "r1", Method: "POST", TS: "2026-12-09T04:52:52.592419Z"},
+		rowMeta{ID: 8, RequestID: "ws", Method: "GET", TS: "2026-12-09T04:52:50Z"},
+		rowMeta{ID: 9, RequestID: "ws", Method: "WS", TS: "2026-12-09T04:52:51.5Z"},
+		rowMeta{ID: 10, RequestID: "ws", Method: "WS", TS: "2026-12-09T04:52:52.5Z"},
+		rowMeta{ID: 11, RequestID: "ws", Method: "WS", TS: "2026-12-09T04:52:53.000999Z"})
+	cases = append(cases, []struct {
+		requestID, ts string
+		want          RowID
+	}{
+		{"r1", "2026-12-09T04:52:52.592Z", 7},
+		{"r1", "2026-12-09T04:52:52.591Z", 0},
+		{"ws", "2026-12-09T04:52:53.000Z", 11}, // its own WS turn, not the one before
+		{"ws", "2026-12-09T04:52:52.999Z", 10},
+	}...)
 	var calls []threadCall
 	for _, c := range cases {
 		calls = append(calls, threadCall{call: reqlogdb.Call{RequestID: c.requestID, Time: at(c.ts)}})
@@ -201,6 +221,118 @@ func TestTurnsOnFixtureWebSocketThread(t *testing.T) {
 		}
 		if !slices.Equal(turn.NewInput, want) {
 			t.Errorf("turn %d new input\n got %+v\nwant %+v", turn.N, turn.NewInput, want)
+		}
+	}
+}
+
+// Every call of the fixture pairs with a request row of its request_id, also
+// the calls whose row falls in the same millisecond after the call's stored
+// ts (the row's ts has more digits and the same first 23 characters).
+func TestTurnsPairEveryFixtureCall(t *testing.T) {
+	srv, _ := newTestServer(t)
+	var sameMS int
+	if err := srv.store.DB().QueryRow(`SELECT count(*) FROM calls c JOIN requests r USING (request_id)
+		WHERE substr(r.ts, 1, 23) = substr(c.ts, 1, 23) AND length(r.ts) > length(c.ts)`).Scan(&sameMS); err != nil {
+		t.Fatal(err)
+	}
+	if sameMS < 3 {
+		t.Fatalf("the fixture has %d rows in the same millisecond after their call, want at least 3", sameMS)
+	}
+	rows, err := srv.store.DB().Query("SELECT DISTINCT session_id FROM calls WHERE session_id IS NOT NULL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessions []string
+	for rows.Next() {
+		var s string
+		if err = rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, s)
+	}
+	_ = rows.Close()
+	var turns, unpaired int
+	for _, s := range sessions {
+		for from := 1; from > 0; {
+			page, errTurns := srv.turns(context.Background(), TurnsRequest{Session: SessionID(s), From: from, Limit: maxTurnLimit, ItemChars: 10})
+			if errTurns != nil {
+				t.Fatal(errTurns)
+			}
+			for _, turn := range page.Turns {
+				turns++
+				if turn.Row == 0 {
+					unpaired++
+					t.Errorf("session %s turn %d (call %d at %s) has no request row", s, turn.N, turn.CallID, turn.Time.Format(time.RFC3339Nano))
+				}
+			}
+			from = page.Next
+		}
+	}
+	if turns == 0 {
+		t.Fatal("no turns read")
+	}
+	t.Logf("%d turns, %d without a row", turns, unpaired)
+}
+
+// Turns read each turn's new input parts and its response, nothing else: with
+// the long thread's shared tools part gone from the blobs table, its turns
+// still come back with content, and so do the rows' response parts.
+func TestTurnsReadOnlyWhatTheyShow(t *testing.T) {
+	srv, exp := newTestServer(t)
+	parts, err := srv.store.Parts(context.Background(), exp.RequestRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tools *reqlogdb.StoredPart
+	for i := range parts {
+		if parts[i].Key == "tools" {
+			tools = &parts[i]
+		}
+	}
+	if tools == nil {
+		t.Fatalf("row %d has no tools part", exp.RequestRow)
+	}
+	var seq int
+	var name, path string
+	if err = srv.store.DB().QueryRow("PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	w, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if _, err = w.Exec("DELETE FROM blobs WHERE hash = ?", tools.Hash[:]); err != nil {
+		t.Fatal(err)
+	}
+	page, err := srv.turns(context.Background(), TurnsRequest{Session: SessionID(exp.LongSession), From: 9, Limit: 3, ItemChars: 50})
+	if err != nil {
+		t.Fatalf("turns without the tools part: %v", err)
+	}
+	for _, turn := range page.Turns {
+		if len(turn.NewInput) == 0 || len(turn.Output) == 0 {
+			t.Errorf("turn %d: %d new input items, %d output items, want both", turn.N, len(turn.NewInput), len(turn.Output))
+		}
+	}
+	h := srv.Handler()
+	if code, body := do(t, h, http.MethodGet, fmt.Sprintf("/v1/requests/%d/response", exp.RequestRow), testKey, ""); code != http.StatusOK {
+		t.Errorf("response part without the tools part: %d %.200s", code, body)
+	}
+}
+
+// Turns and parts stop at the server's deadline with 504, as queries do.
+func TestTurnsAndPartsHaveADeadline(t *testing.T) {
+	srv, exp := newTestServer(t)
+	srv.queryTimeout = time.Nanosecond
+	h := srv.Handler()
+	for _, target := range []string{
+		"/v1/threads/" + exp.LongSession + "/turns?limit=100",
+		fmt.Sprintf("/v1/requests/%d/request", exp.RequestRow),
+		fmt.Sprintf("/v1/requests/%d/response", exp.RequestRow),
+	} {
+		code, body := do(t, h, http.MethodGet, target, testKey, "")
+		if code != http.StatusGatewayTimeout || !strings.Contains(body, `"error"`) {
+			t.Errorf("%s past the deadline: %d %.200s, want 504 with an error", target, code, body)
 		}
 	}
 }

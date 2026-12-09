@@ -41,12 +41,12 @@ This works whatever `request-log` says: the middleware marks every request the S
 
 ## Calls
 
-Every usage record CPA publishes, one per upstream model call, also becomes a row of the `calls` table: time (`ts`, fixed-width UTC such as `2026-12-09T01:39:15.577Z`, so text order is time order), `request_id`, session and parent session, `key_hash`, model, provider, stream flag, tokens, latency, time to first token, and failure with the upstream status. A usage plugin registered by name when `CPA_REQUEST_LOG_DB` is set builds the rows (`internal/api/request_log_calls.go`, hook marked `// fork: request log calls`), and they go through the same writer queue as request rows.
+Every usage record CPA publishes, one per upstream model call, also becomes a row of the `calls` table: time (`ts`, fixed-width UTC such as `2026-12-09T01:39:15.577Z`, so text order is time order), `request_id`, session and parent session, `key_hash`, model, provider, stream flag, tokens, latency, time to first token, and failure with the upstream status. A usage plugin registered by name when `CPA_REQUEST_LOG_DB` is set builds the rows (`internal/api/request_log_calls.go`, hook marked `// fork: request log calls`), and the request log's one writer goroutine stores them from a queue of their own.
 
 - Sessions follow `coreusage.SessionIDs`, the rule the Redis usage feed to CPAMP uses, so CPAMP's events and the calls name the same thread.
 - Tokens follow `coreusage.EnsureTokenBreakdownForProvider`, the same for every provider: `input_tokens` = `uncached_input_tokens` + `cache_read_tokens` + `cache_write_tokens`, and `output_tokens` includes `reasoning_tokens`.
-- `request_id` equals the `requests` row's. The calls of a Responses WebSocket share the connection's `request_id`; a call belongs to the `WS` turn row with the latest `ts` at or before its own (compare parsed times: `requests.ts` trims trailing zeros, so its text order can be wrong within a second).
-- A call whose queue slot is taken is dropped with a warning, like a request row, so counts can differ slightly from CPAMP's.
+- `request_id` equals the `requests` row's. The calls of a Responses WebSocket share the connection's `request_id`; a call belongs to the `WS` turn row with the latest `ts` at or before its own (compare parsed times: `requests.ts` trims trailing zeros, so its text order can be wrong within a second; and compare in milliseconds, the precision of `calls.ts`, because a row in the same millisecond as its call can carry more digits and look later).
+- When the calls queue (256 calls) is full, a call is dropped with a warning, like a request row, so counts can differ slightly from CPAMP's. Calls never take a request row's place.
 
 `reqlog <db> backfill-calls <usage.sqlite>` copies CPAMP's usage events older than the first `calls` row into `calls`, in one transaction, and prints how many it inserted. A second run inserts nothing. Backfilled rows take CPAMP's normalized input columns and its `output_tokens` and `total_tokens` as CPAMP stored them.
 
@@ -71,6 +71,6 @@ Metadata columns are plain SQL: `sqlite3 requests.sqlite "SELECT model, count(*)
 
 ## Limits
 
-- Writes run on one background goroutine with a queue of 32 requests; a WebSocket connection and its turns take one place. When the queue is full, records are dropped with a warning; requests are never slowed down.
+- Writes run on one background goroutine with a queue of 32 requests, and a separate queue of 256 calls; a WebSocket connection and its turns take one place. When the queue is full, records are dropped with a warning; requests are never slowed down.
 - Records still in the queue when the process stops are lost, and so are the turns of WebSocket connections still open.
 - There is no automatic retention. Delete old rows with SQL; blobs no longer referenced stay until a cleanup removes them.

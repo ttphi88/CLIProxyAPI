@@ -1044,9 +1044,9 @@ func TestUsageQueuePluginSerializesMeasurementsAndOmitsWhenEmpty(t *testing.T) {
 	})
 }
 
-// The feed's session_id and parent_session_id for the cases of
-// sdk/cliproxy/usage/session_ids_test.go: the answers the feed gave before
-// coreusage.SessionIDs took over its rule.
+// fork: request log calls. The feed's session_id and parent_session_id for
+// the cases of sdk/cliproxy/usage/session_ids_test.go: the answers the feed
+// gave before coreusage.SessionIDs took over its rule.
 func TestUsageQueuePluginSessionCases(t *testing.T) {
 	cases := []struct {
 		name                    string
