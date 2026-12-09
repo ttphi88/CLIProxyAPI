@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -42,10 +42,11 @@ const (
 const sqliteRecursive = 33
 
 // publicViews are created as TEMP views on every connection. They are part of
-// the documented schema; the tables they read belong to CPA and CPAMP.
+// the documented schema. keys reads the dashboard's key names through
+// key_names(); threads reads calls.
 const publicViews = `
 CREATE TEMP VIEW keys AS
-  SELECT api_key_hash AS key_hash, alias AS name FROM cpamp.api_key_aliases;
+  SELECT key AS key_hash, value AS name FROM json_each(key_names());
 CREATE TEMP VIEW threads AS
   SELECT session_id, max(parent_session_id) AS parent_session_id, min(key_hash) AS key_hash,
          min(ts) AS first_ts, max(ts) AS last_ts, count(*) AS calls,
@@ -57,20 +58,25 @@ CREATE TEMP VIEW threads AS
 `
 
 // hiddenColumns read as NULL in SQL: compressed content, served decoded by
-// /v1/requests/{id}/{part} instead.
+// /v1/requests/{id}/{part} instead. This keeps content out of query results;
+// it is no access boundary. SQLite doesn't ask the authorizer about columns
+// that a USING or NATURAL join reads, so such a join returns them, and also
+// reads blobs and sqlite_master. Everyone who can query can read the same
+// content through /v1/requests, and the query connection has no other
+// database attached.
 var hiddenColumns = map[string]bool{"headers": true, "body_head": true, "body_parts": true, "response": true, "upstream": true}
 
 // readableTables are the tables and views SQL may read, with their database.
+// json_each is SQLite's table-valued function, which the keys view reads.
 var readableTables = map[string]string{
-	"calls": "main", "requests": "main", "api_key_aliases": "cpamp", "keys": "temp", "threads": "temp",
+	"calls": "main", "requests": "main", "json_each": "main", "keys": "temp", "threads": "temp",
 }
 
 // A read of a TEMP view may also come with database main: SQLite reports a
 // GROUP BY alias of a view column, joined with a main table, in the other
 // table's database. The request log has no table, view or index named keys or
 // threads (reqlogdb's TestSchemaLeavesKeysAndThreadsToTheAPIViews), so such a
-// read is always the view. The same report in database cpamp stays denied,
-// because CPAMP's schema isn't ours.
+// read is always the view.
 func readableIn(table, database string) bool {
 	want, listed := readableTables[table]
 	return listed && (database == want || want == "temp" && database == "main")
@@ -79,26 +85,25 @@ func readableIn(table, database string) bool {
 var queryDrivers atomic.Int64
 
 // openQueryDB opens requests.sqlite read-only for SQL from agents. Each
-// connection attaches CPAMP's usage.sqlite read-only as "cpamp", creates
-// publicViews, turns on query_only, sets the length limit,
-// registers percentile(x, p), and then installs authorize. It runs no
-// statement on either database file.
-func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
+// connection registers key_names() from names and percentile(x, p), creates
+// publicViews, turns on query_only, sets the length limit, and then installs
+// authorize. It runs no statement on the database file.
+func openQueryDB(requestLogPath string, names *keyNames) (*sql.DB, error) {
 	name := fmt.Sprintf("sqlite3-reqlogapi-%d", queryDrivers.Add(1))
 	sql.Register(name, &sqlite3.SQLiteDriver{ConnectHook: func(c *sqlite3.SQLiteConn) error {
-		if _, err := c.Exec("ATTACH DATABASE ? AS cpamp", []driver.Value{"file:" + usagePath + "?mode=ro"}); err != nil {
-			return fmt.Errorf("attach usage database %s read-only: %w", usagePath, err)
+		if err := c.RegisterFunc("key_names", names.get, false); err != nil {
+			return err
+		}
+		if err := c.RegisterAggregator("percentile", newPercentile, true); err != nil {
+			return err
 		}
 		if _, err := c.Exec(publicViews+"PRAGMA query_only = 1;", nil); err != nil {
 			return fmt.Errorf("create the public views: %w", err)
 		}
-		// No SQLITE_LIMIT_COLUMN: SQLite applies it to the schema too, and
-		// rereads CPAMP's 66-column usage_events whenever CPAMP changes its
-		// schema. runQuery checks a result's columns instead.
+		// No SQLITE_LIMIT_COLUMN: SQLite applies it to every WITH table and
+		// subquery too, which may be wider than a result. runQuery checks a
+		// result's columns instead.
 		c.SetLimit(sqlite3.SQLITE_LIMIT_LENGTH, maxValueBytes)
-		if err := c.RegisterAggregator("percentile", newPercentile, true); err != nil {
-			return err
-		}
 		c.RegisterAuthorizer(authorize)
 		return nil
 	}})
@@ -117,7 +122,8 @@ func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
 // authorize is the SQLite authorizer: SELECT, functions and recursive queries
 // pass, reads of requests' hidden columns return NULL, reads of
 // readableTables pass, and everything else is denied: blobs, the schema
-// tables, other CPAMP tables, writes, ATTACH and PRAGMA.
+// tables, writes, ATTACH and PRAGMA. A USING or NATURAL join gets past the
+// read checks, as hiddenColumns says; ATTACH and writes stay denied.
 // The driver passes the database name as the fourth argument and leaves out
 // the view or trigger name.
 func authorize(op int, table, column, database string) int {
@@ -137,6 +143,77 @@ func authorize(op int, table, column, database string) int {
 	}
 	return sqlite3.SQLITE_DENY
 }
+
+// keyNamesFailed starts the error of a key_names() call that couldn't read
+// CPAMP. SQLite passes the function's error on as text, and queryFailed
+// answers it with 503.
+const keyNamesFailed = "read key names from the dashboard's database"
+
+// keyNamesMaxAge is how long key_names() reuses the names it read. A variable
+// so tests can shorten it.
+var keyNamesMaxAge = 30 * time.Second
+
+// keyNames reads the dashboard's key names from CPAMP's usage.sqlite for the
+// keys view, over a read-only connection of its own that runs only that one
+// statement. Agent SQL never gets CPAMP's database attached: a USING join
+// would read any of its tables, such as settings. The connection stays open
+// for the server's life, which keeps CPAMP's WAL files present while CPAMP
+// restarts.
+type keyNames struct {
+	db     *sql.DB
+	mu     sync.Mutex
+	json   string
+	readAt time.Time
+}
+
+func openKeyNames(usagePath string) (*keyNames, error) {
+	db, err := sql.Open("sqlite3", "file:"+usagePath+"?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err = db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open usage database %s for key names: %w", usagePath, err)
+	}
+	return &keyNames{db: db}, nil
+}
+
+// get is the SQL function key_names(): a JSON object from key hash to name,
+// read at most keyNamesMaxAge ago.
+func (k *keyNames) get() (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.json != "" && time.Since(k.readAt) < keyNamesMaxAge {
+		return k.json, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := k.db.QueryContext(ctx, "SELECT api_key_hash, alias FROM api_key_aliases WHERE api_key_hash IS NOT NULL AND alias IS NOT NULL")
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", keyNamesFailed, err)
+	}
+	defer func() { _ = rows.Close() }()
+	names := map[string]string{}
+	for rows.Next() {
+		var hash, name string
+		if err = rows.Scan(&hash, &name); err != nil {
+			return "", fmt.Errorf("%s: %w", keyNamesFailed, err)
+		}
+		names[hash] = name
+	}
+	if err = rows.Err(); err != nil {
+		return "", fmt.Errorf("%s: %w", keyNamesFailed, err)
+	}
+	data, err := json.Marshal(names)
+	if err != nil {
+		return "", err
+	}
+	k.json, k.readAt = string(data), time.Now()
+	return k.json, nil
+}
+
+func (k *keyNames) Close() error { return k.db.Close() }
 
 // percentile is the aggregate percentile(x, p): the nearest-rank p-th
 // percentile of x, p from 0 to 100. NULL values of x are skipped; with none
