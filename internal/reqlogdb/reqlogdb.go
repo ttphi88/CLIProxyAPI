@@ -83,7 +83,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("open request log db: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(schema); err != nil {
+	if _, err = db.Exec(schema + callsSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create request log schema: %w", err)
 	}
