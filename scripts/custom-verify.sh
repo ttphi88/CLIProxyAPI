@@ -7,12 +7,15 @@
 #          CPA_REQUEST_LOG_DB set, send requests through it, and read them back
 #          with reqlog: bodies rebuild byte for byte, keys are masked, a failed
 #          request keeps the upstream error, and each Responses WebSocket turn
-#          gets its own WS row. Then start a second proxy with
+#          gets its own WS row, and each call leaves a calls row. Then start a second proxy with
 #          CPA_KEY_POLICY_FILE set and check client-key policies: model lists,
 #          quota reserves (also across a restart), route refusals, key lifecycle
 #          and a missing policy file. Then start a third proxy with
 #          CPA_RESPONSES_WS_IDLE_TIMEOUT=2s and check that it closes silent
-#          Responses WebSockets, and only those. No accounts or network needed.
+#          Responses WebSockets, and only those. Last, generate the synthetic
+#          fixture into a read-only folder and check reqlog-api on it: docs,
+#          the key check, the SQL guard, row caps, thread turns and stored
+#          parts, and that it wrote nothing. No accounts or network needed.
 #
 # Prints one PASS or FAIL line per check and ends with "RESULT: PASS" or
 # "RESULT: FAIL" and the evidence folder; exit code 0 means every check passed.
@@ -33,6 +36,8 @@ KP_GUEST=verify-kp-guest         # kp-model-x only
 KP_RESERVE=verify-kp-reserve     # both models, 20% weekly reserve
 KP_ROT_OLD=verify-kp-rotate-old  # created, rotated and deleted through management
 KP_ROT_NEW=verify-kp-rotate-new
+API_KEY=verify-reqlog-api-key    # reqlog-api's management key
+API_TZ=Asia/Bangkok              # east of UTC: a local day differs from the UTC day
 failures=0
 pids=()
 
@@ -106,7 +111,10 @@ check() {
     sdk/api/handlers/key_policy.go sdk/api/handlers/key_policy_test.go internal/api/server_keypolicy.go
     internal/api/server_keypolicy_test.go internal/api/handlers/management/key_policy_keys.go
     sdk/api/handlers/openai/openai_responses_websocket_idle.go sdk/api/handlers/openai/openai_responses_websocket_idle_test.go
-    internal/logging/request_logger_sqlite_ws.go internal/logging/request_logger_sqlite_ws_test.go)
+    internal/logging/request_logger_sqlite_ws.go internal/logging/request_logger_sqlite_ws_test.go
+    internal/logging/request_logger_sqlite_calls.go internal/logging/request_logger_sqlite_calls_test.go
+    internal/api/request_log_calls.go internal/api/request_log_calls_test.go sdk/cliproxy/usage/session_ids.go
+    sdk/cliproxy/usage/session_ids_test.go internal/redisqueue/plugin.go internal/reqlogapi cmd/reqlog-api)
   gofmt_clean() {
     local bad
     bad=$(gofmt -l "${fork[@]}")
@@ -114,10 +122,13 @@ check() {
   }
   export CGO_ENABLED=1
   step "gofmt on the fork's code" gofmt_clean
-  step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/... ./internal/keypolicy/
+  step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/... ./internal/keypolicy/ \
+    ./internal/reqlogapi/... ./cmd/reqlog-api/
   step "go test reqlogdb, logging, api" go test -skip "$FLAKY" ./internal/reqlogdb/ ./internal/logging/ ./internal/api/...
   step "go test keypolicy, handlers, auth key reserve" go_test_keypolicy
   step "go test Responses WebSocket idle close" go test -run IdleClose ./sdk/api/handlers/openai/
+  step "go test calls, session rule, Redis feed, reqlog-api, reqlog backfill" \
+    go test ./internal/reqlogapi/... ./sdk/cliproxy/usage/ ./internal/redisqueue/ ./cmd/reqlog/
   step "go build ./cmd/..." go build -o /dev/null ./cmd/...
 }
 
@@ -141,6 +152,7 @@ cleanup() {
   local pid
   for pid in "${pids[@]+"${pids[@]}"}"; do kill "$pid" 2>/dev/null || true; done
   for pid in "${pids[@]+"${pids[@]}"}"; do wait "$pid" 2>/dev/null || true; done
+  [[ -z ${API_FIX:-} ]] || chmod -R u+w "$API_FIX" # the evidence folder stays removable
 }
 
 free_port() {
@@ -174,8 +186,10 @@ smoke() {
   export CGO_ENABLED=1
   if ! { go build -o "$bin/cpa" ./cmd/server && go build -o "$bin/reqlog" ./cmd/reqlog &&
     go build -o "$bin/mock" ./scripts/verify/mockupstream && go build -o "$bin/wsclient" ./scripts/verify/wsclient &&
-    go build -o "$bin/reqrows" ./scripts/verify/reqrows; } >>"$OUT/smoke.log" 2>&1; then
-    echo "FAIL smoke: build cpa, reqlog, the mock upstream and the WebSocket client (see $SHOW/smoke.log)"
+    go build -o "$bin/reqrows" ./scripts/verify/reqrows && go build -o "$bin/reqlog-api" ./cmd/reqlog-api &&
+    go build -o "$bin/fixturegen" ./internal/reqlogapi/fixture/fixturegen && go build -o "$bin/jget" ./scripts/verify/jget &&
+    go build -o "$bin/sqlq" ./scripts/verify/sqlq; } >>"$OUT/smoke.log" 2>&1; then
+    echo "FAIL smoke: build cpa, reqlog, reqlog-api, the mock upstream and the smoke tools (see $SHOW/smoke.log)"
     failures=$((failures + 1))
     return
   fi
@@ -278,9 +292,213 @@ EOF
   expect "no stored header or upstream record contains a full key" not_grep "$CLIENT_KEY|$UPSTREAM_KEY" "$stored"
 
   expect "key policies off: /v0/management/key-policies answers 404 while management answers" management_off
+  smoke_calls "$bin" "$run" "$model"
   smoke_wslog "$bin" "$run" "$model"
   smoke_idle "$bin" "$run" "$model"
   smoke_keypolicy "$bin" "$run/kp" "$(cat "$run/mock.port")"
+  smoke_api "$bin" "$run/api"
+}
+
+# Calls: one Messages and one Responses request through the proxy each leave
+# one calls row with their requests row's request_id and the mock's usage
+# (input 12, output 7, total 19).
+smoke_calls() {
+  local bin=$1 db=$2/requests.sqlite model=$3 last i got=""
+  last=$("$bin/sqlq" "$db" "SELECT coalesce(max(id), 0) FROM requests")
+  local auth=(-H "Authorization: Bearer $CLIENT_KEY" -H 'Content-Type: application/json')
+  curl -sS -o "$OUT/calls-messages.out" "${auth[@]}" \
+    --data-binary '{"model":"'"$model"'","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"calls smoke"}]}' \
+    "http://127.0.0.1:$PORT/v1/messages" || true
+  curl -sS -o "$OUT/calls-responses.out" "${auth[@]}" \
+    --data-binary '{"model":"'"$model"'","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"calls smoke"}]}]}' \
+    "http://127.0.0.1:$PORT/v1/responses" || true
+  local q="SELECT r.url, r.request_id, count(c.id), min(c.input_tokens), min(c.output_tokens), min(c.total_tokens)
+    FROM requests r LEFT JOIN calls c ON c.request_id = r.request_id WHERE r.id > $last GROUP BY r.id ORDER BY r.id"
+  for i in $(seq 1 50); do # rows and calls are written by a background goroutine
+    got=$("$bin/sqlq" "$db" "$q" 2>>"$OUT/smoke.log" || true)
+    [[ $(awk -F'\t' '$3 == 1' <<<"$got" | wc -l | tr -d ' ') -ge 2 ]] && break
+    sleep 0.2
+  done
+  printf '%s\n' "$got" >"$OUT/calls-rows.tsv"
+  expect "a Messages and a Responses request each leave one calls row with their request_id and the mock's tokens (12 in, 7 out, 19 total)" \
+    calls_match "$OUT/calls-rows.tsv"
+}
+
+calls_match() {
+  cat "$1"
+  test "$(cut -f1,3- "$1" | paste -sd'|' -)" = "$(printf '/v1/messages\t1\t12\t7\t19|/v1/responses\t1\t12\t7\t19')" &&
+    test "$(cut -f2 "$1" | grep -c .)" = 2
+}
+
+# reqlog-api on the synthetic fixture, in a folder made read-only.
+smoke_api() {
+  local bin=$1 dir=$2 i
+  API_BIN=$bin API_DIR=$dir API_FIX=$dir/fixture
+  mkdir -p "$dir"
+  if ! TZ=$API_TZ "$bin/fixturegen" -out "$API_FIX" -tz "$API_TZ" >>"$OUT/smoke.log" 2>&1; then
+    echo "FAIL smoke: fixturegen writes the reqlog-api fixture (see $SHOW/smoke.log)"
+    failures=$((failures + 1))
+    API_FIX=''
+    return
+  fi
+  fixture_sums >"$dir/fixture.before"
+  chmod -R a-w "$API_FIX"
+  printf '%s\n' "$API_KEY" >"$dir/api.key"
+  API_PORT=$(free_port) || die "No free local port found for reqlog-api."
+  API=http://127.0.0.1:$API_PORT
+  (TZ=$API_TZ REQLOG_API_LISTEN=127.0.0.1:$API_PORT REQLOG_API_BASE_URL=$API REQLOG_API_KEY_FILE=$dir/api.key \
+    REQLOG_API_REQUEST_LOG=$API_FIX/reqlog/requests.sqlite REQLOG_API_USAGE_DB=$API_FIX/cpamp/usage.sqlite \
+    exec "$bin/reqlog-api" >"$dir/api.log" 2>&1) &
+  API_PID=$!
+  pids+=("$API_PID")
+  API_SERVED=0
+  for i in $(seq 1 50); do
+    [[ $(curl -s -o "$dir/docs.md" -w '%{http_code}' "$API/" || true) == 200 ]] && { API_SERVED=1; break; }
+    kill -0 "$API_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  if ((API_SERVED)); then
+    echo "PASS smoke: reqlog-api ready on port $API_PORT, serving the read-only fixture"
+  else
+    echo "FAIL smoke: reqlog-api ready on the read-only fixture (see $SHOW/run/api/api.log)"
+    failures=$((failures + 1))
+  fi
+  expect "reqlog-api: GET / answers 200 without a key and names every table and column, the base URL and the time zone, with no {{" api_docs
+  expect "reqlog-api: the docs' chart example as CSV returns exactly the fixture's expected CSV" api_chart
+  expect "reqlog-api: blobs, sqlite_master, CPAMP tables besides api_key_aliases, writes, PRAGMA, ATTACH and two statements get 400, and requests' content columns read NULL" \
+    api_refusals
+  expect "reqlog-api: a 600-row query returns 500 rows and truncated as JSON, all 600 as CSV" api_caps
+  expect "reqlog-api: turns 2-4 of the fixture's WebSocket thread pair with its WS rows, with total, next, items cut at 40 characters and gap kinds tool and user" \
+    api_turns
+  expect "reqlog-api: GET /v1/requests/{id}/request returns the stored body byte for byte; an unknown part gives 400, an unknown id 404" api_parts
+  expect "reqlog-api: every /v1/ route answers 401 with a JSON error without a key and with a wrong one, and the key appears in no answer and not in its log" \
+    api_auth
+  local alive=0
+  kill -0 "$API_PID" 2>/dev/null && alive=1
+  kill "$API_PID" 2>/dev/null || true
+  wait "$API_PID" 2>/dev/null || true
+  fixture_sums >"$dir/fixture.after"
+  expect "reqlog-api served the smoke from the read-only fixture until stopped, and left it as it was: same sha256 sums, no new file" \
+    api_untouched "$alive"
+  chmod -R u+w "$API_FIX"
+}
+
+# fixture_sums: path and sha256 of every file in the fixture folder.
+fixture_sums() {
+  (cd "$API_FIX" && find . -type f | LC_ALL=C sort | while read -r f; do printf '%s  %s\n' "$(sha256_file "$f")" "$f"; done)
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+# api_q <name> <format> <statement>: POST a query, save the answer to api-<name>.out, print the status.
+api_q() {
+  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" --data-binary "$3" "$API/v1/query?format=$2"
+}
+
+# api_get <name> <path> [key]: GET with the key (or the one given), save the answer, print the status.
+api_get() {
+  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' -H "Authorization: Bearer ${3-$API_KEY}" "$API$2"
+}
+
+api_docs() {
+  local page=$API_DIR/docs.md table col
+  ((API_SERVED)) || return 1
+  grep -qF "\`$API\`" "$page" && grep -qF "\`$API_TZ\`" "$page" || { echo "base URL or time zone missing"; return 1; }
+  if grep -qF '{{' "$page"; then echo "a template action is left"; return 1; fi
+  for table in calls threads keys requests; do
+    grep -qF "### \`$table\`" "$page" || { echo "no section for $table"; return 1; }
+    test "$(api_q "cols-$table" json "SELECT * FROM $table LIMIT 0")" = 200 || return 1
+    for col in $("$API_BIN/jget" "$API_DIR/api-cols-$table.out" columns | tr -d '[]"' | tr ',' ' '); do
+      grep -qF "| \`$col\` |" "$page" || { echo "the page doesn't name $table.$col"; return 1; }
+    done
+  done
+}
+
+api_chart() {
+  sed -n "/<<'SQL'\$/,/^SQL\$/p" "$API_DIR/docs.md" | sed '1d;$d' >"$API_DIR/chart.sql"
+  test -s "$API_DIR/chart.sql" || { echo "no chart example in the docs"; return 1; }
+  test "$(curl -sS -o "$API_DIR/chart.csv" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" \
+    --data-binary @"$API_DIR/chart.sql" "$API/v1/query?format=csv")" = 200 || return 1
+  cat "$API_DIR/chart.csv"
+  cmp "$API_FIX/expected/chart.csv" "$API_DIR/chart.csv"
+}
+
+api_refusals() {
+  local s n=0 code
+  while IFS= read -r s; do
+    n=$((n + 1))
+    code=$(api_q "refused-$n" json "$s")
+    echo "refused $n: $code $(cat "$API_DIR/api-refused-$n.out") <- $s"
+    test "$code" = 400 && grep -q '^{"error":"' "$API_DIR/api-refused-$n.out" || return 1
+  done <<'SQL'
+SELECT * FROM blobs
+SELECT count(*) FROM blobs
+SELECT name, sql FROM sqlite_master
+SELECT * FROM cpamp.usage_events
+SELECT * FROM cpamp.settings
+DELETE FROM calls
+INSERT INTO calls (ts) VALUES ('x')
+CREATE TABLE x (a)
+PRAGMA table_info(requests)
+ATTACH DATABASE 'other.sqlite' AS other
+SELECT 1; SELECT 2
+SQL
+  local content="count(headers) + count(body_head) + count(body_parts) + count(response) + count(upstream)"
+  test "$(api_q nulls csv "SELECT $content FROM requests")" = 200 || return 1
+  echo "content values through the API: $(tail -n 1 "$API_DIR/api-nulls.out"); in the file: $("$API_BIN/sqlq" "$API_FIX/reqlog/requests.sqlite" "SELECT $content FROM requests")"
+  test "$(tail -n 1 "$API_DIR/api-nulls.out")" = 0 && test "$("$API_BIN/sqlq" "$API_FIX/reqlog/requests.sqlite" "SELECT $content FROM requests")" -gt 0
+}
+
+api_caps() {
+  local q="WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) SELECT i FROM n"
+  test "$(api_q caps-json json "$q")" = 200 && test "$(api_q caps-csv csv "$q")" = 200 || return 1
+  echo "JSON rows $("$API_BIN/jget" "$API_DIR/api-caps-json.out" 'rows.#'), truncated $("$API_BIN/jget" "$API_DIR/api-caps-json.out" truncated); CSV lines $(wc -l <"$API_DIR/api-caps-csv.out")"
+  test "$("$API_BIN/jget" "$API_DIR/api-caps-json.out" 'rows.#')" = 500 && test "$("$API_BIN/jget" "$API_DIR/api-caps-json.out" truncated)" = true &&
+    test "$(wc -l <"$API_DIR/api-caps-csv.out" | tr -d ' ')" = 601 && test "$(tail -n 1 "$API_DIR/api-caps-csv.out")" = 600
+}
+
+api_turns() {
+  local exp=$API_FIX/expected/expected.json session got=$API_DIR/api-turns.out pair
+  session=$("$API_BIN/jget" "$exp" ws_session | tr -d '"')
+  test "$(api_get turns "/v1/threads/$session/turns?from=2&limit=3&item_chars=40")" = 200 || { cat "$got"; return 1; }
+  for pair in total_turns:turns.total_turns next_from:turns.next_from turns.#.n:turns.n turns.#.row:turns.row \
+    turns.#.gap_kind:turns.gap_kind turns.#.new_input:turns.new_input; do
+    local g w
+    g=$("$API_BIN/jget" "$got" "${pair%%:*}")
+    w=$("$API_BIN/jget" "$exp" "${pair#*:}")
+    echo "${pair%%:*}: got $g, want $w"
+    [[ -n $w && $g == "$w" ]] || return 1
+  done
+}
+
+api_parts() {
+  local id
+  id=$("$API_BIN/jget" "$API_FIX/expected/expected.json" request_row)
+  test "$(api_get part "/v1/requests/$id/request")" = 200 && cmp "$API_FIX/expected/request.body" "$API_DIR/api-part.out" &&
+    test "$(api_get part-bad "/v1/requests/$id/bogus")" = 400 && test "$(api_get part-none /v1/requests/99999999/request)" = 404
+}
+
+api_auth() {
+  local target key n=0 code
+  for target in "POST /v1/query" "GET /v1/threads/x/turns" "GET /v1/requests/1/request" "GET /v1/no-such-route"; do
+    for key in none wrong; do
+      n=$((n + 1))
+      local args=(-sS -o "$API_DIR/api-auth-$n.out" -w '%{http_code}' -X "${target%% *}")
+      [[ $key == none ]] || args+=(-H "Authorization: Bearer wrong-$API_KEY")
+      [[ $target != POST* ]] || args+=(--data-binary 'SELECT 1')
+      code=$(curl "${args[@]}" "$API${target#* }")
+      echo "$target, $key key: $code $(cat "$API_DIR/api-auth-$n.out")"
+      test "$code" = 401 && grep -q '^{"error":"' "$API_DIR/api-auth-$n.out" || return 1
+    done
+  done
+  ! grep -rlF -- "$API_KEY" "$API_DIR"/api-*.out "$API_DIR/api.log" "$API_DIR/docs.md"
+}
+
+api_untouched() {
+  ((API_SERVED)) && test "$1" = 1 || { echo "reqlog-api did not serve until the end (ready $API_SERVED, alive $1)"; return 1; }
+  diff "$API_DIR/fixture.before" "$API_DIR/fixture.after"
 }
 
 # WebSocket turn rows: the proxy above runs with request-log: false and
