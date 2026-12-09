@@ -20,19 +20,18 @@ import (
 // Bodies can be a few MB each, so keep it small; when full, records are dropped.
 const sqliteQueueSize = 32
 
+// sqliteCallQueueSize bounds how many calls wait for the writer. Calls are a
+// few hundred bytes and have their own queue, so they never take a request
+// row's place.
+const sqliteCallQueueSize = 256
+
 // SQLiteRequestLogger writes every proxied request to a SQLite database
 // (see internal/reqlogdb) instead of one text file per request. It is always
 // enabled; writes happen on one background goroutine and never block a request.
 type SQLiteRequestLogger struct {
 	store *reqlogdb.Store
-	queue chan writeBatch
-}
-
-// writeBatch is what the writer stores in one transaction: a request's rows,
-// or a usage record's calls.
-type writeBatch struct {
-	rows  []*reqlogdb.Record
-	calls []*reqlogdb.Call
+	queue chan []*reqlogdb.Record // each batch is written in one transaction
+	calls chan *reqlogdb.Call     // each call is written in its own transaction
 }
 
 // NewSQLiteRequestLogger opens the database at path and starts the writer.
@@ -41,22 +40,33 @@ func NewSQLiteRequestLogger(path string) (*SQLiteRequestLogger, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &SQLiteRequestLogger{store: store, queue: make(chan writeBatch, sqliteQueueSize)}
+	l := &SQLiteRequestLogger{store: store, queue: make(chan []*reqlogdb.Record, sqliteQueueSize), calls: make(chan *reqlogdb.Call, sqliteCallQueueSize)}
 	go l.writer()
 	log.Infof("request log: writing to SQLite database %s", path)
 	return l, nil
 }
 
+// writer is the one goroutine that writes: request rows from queue and calls
+// from calls. It returns once both channels are closed and drained.
 func (l *SQLiteRequestLogger) writer() {
-	for b := range l.queue {
-		if batch := b.rows; len(batch) > 0 {
+	queue, calls := l.queue, l.calls
+	for queue != nil || calls != nil {
+		select {
+		case batch, ok := <-queue:
+			if !ok {
+				queue = nil
+				continue
+			}
 			if err := l.store.InsertBatch(batch); err != nil {
 				log.Errorf("request log: %v; dropped %d row(s) of %s %s request_id=%s", err, len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
 			}
-		}
-		if len(b.calls) > 0 {
-			if err := l.store.InsertCalls(b.calls); err != nil {
-				log.Warnf("request log: %v; dropped %d call(s) of request_id=%s", err, len(b.calls), b.calls[0].RequestID)
+		case c, ok := <-calls:
+			if !ok {
+				calls = nil
+				continue
+			}
+			if err := l.store.InsertCalls([]*reqlogdb.Call{c}); err != nil {
+				log.Warnf("request log: %v; dropped a call of request_id=%s", err, c.RequestID)
 			}
 		}
 	}
@@ -67,7 +77,7 @@ func (l *SQLiteRequestLogger) enqueue(r *reqlogdb.Record) { l.enqueueBatch([]*re
 // enqueueBatch queues records that are stored together or not at all.
 func (l *SQLiteRequestLogger) enqueueBatch(batch []*reqlogdb.Record) {
 	select {
-	case l.queue <- writeBatch{rows: batch}:
+	case l.queue <- batch:
 	default:
 		log.Warnf("request log: writer queue full, dropped %d row(s) of %s %s request_id=%s", len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
 	}

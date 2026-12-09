@@ -81,3 +81,44 @@ func (s *Store) PartData(ctx context.Context, h PartHash) ([]byte, error) {
 	}
 	return decompress(data)
 }
+
+// Content returns one compressed content column of a row, decoded:
+// "headers", "response" or "upstream". It reads nothing else of the row and
+// returns sql.ErrNoRows when the row doesn't exist.
+func (s *Store) Content(ctx context.Context, id int64, column string) ([]byte, error) {
+	switch column {
+	case "headers", "response", "upstream":
+	default:
+		return nil, fmt.Errorf("%q is not a content column", column)
+	}
+	var data []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT "+column+" FROM requests WHERE id = ?", id).Scan(&data); err != nil {
+		return nil, err
+	}
+	return decompress(data)
+}
+
+// Body returns a row's request body, rebuilt from its head and parts, like
+// Get but with ctx and without the row's other columns. It returns
+// sql.ErrNoRows when the row doesn't exist.
+func (s *Store) Body(ctx context.Context, id int64) ([]byte, error) {
+	var head, hashes []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT body_head, body_parts FROM requests WHERE id = ?", id).Scan(&head, &hashes); err != nil {
+		return nil, err
+	}
+	head, err := decompress(head)
+	if err != nil {
+		return nil, err
+	}
+	var parts [][]byte
+	for i := 0; i+HashSize <= len(hashes); i += HashSize {
+		var h PartHash
+		copy(h[:], hashes[i:])
+		data, errPart := s.PartData(ctx, h)
+		if errPart != nil {
+			return nil, errPart
+		}
+		parts = append(parts, data)
+	}
+	return Join(head, parts)
+}

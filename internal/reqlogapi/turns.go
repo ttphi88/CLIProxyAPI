@@ -118,11 +118,11 @@ func (s *Server) turnContent(ctx context.Context, f format, row RowID, prev, cur
 		}
 		newInput = append(newInput, items...)
 	}
-	rec, err := s.store.Get(int64(row))
+	response, err := s.store.Content(ctx, int64(row), string(PartResponse))
 	if err != nil {
 		return nil, nil, fmt.Errorf("request row %d: %w", row, err)
 	}
-	out, err := f.output(rec.Response)
+	out, err := f.output(response)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -217,17 +217,20 @@ func (s *Server) rowMetas(ctx context.Context, calls []threadCall) ([]rowMeta, e
 // that is its one row; for a WebSocket connection it is the call's WS turn,
 // not the connection's GET row. Times are compared as parsed time.Time,
 // because requests.ts trims trailing zeros and its text order can be wrong
-// within one second.
+// within one second. They are compared in milliseconds, the precision of
+// calls.ts (and of backfilled calls): requests.ts keeps more digits, so a row
+// in the same millisecond as its call can look later than the stored call.
 func pairRows(calls []threadCall, rows []rowMeta) []threadCall {
 	for i := range calls {
 		var best RowID
 		var bestTime time.Time
+		callMS := calls[i].call.Time.Truncate(time.Millisecond)
 		for _, r := range rows {
 			if r.RequestID == "" || r.RequestID != calls[i].call.RequestID {
 				continue
 			}
 			t, err := time.Parse(time.RFC3339Nano, r.TS)
-			if err != nil || t.After(calls[i].call.Time) {
+			if err != nil || t.Truncate(time.Millisecond).After(callMS) {
 				continue
 			}
 			if best == 0 || t.After(bestTime) || (t.Equal(bestTime) && r.ID > best) {
