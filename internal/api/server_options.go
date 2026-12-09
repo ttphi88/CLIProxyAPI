@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage" // fork: request log calls
 	log "github.com/sirupsen/logrus"
 )
 
@@ -42,6 +43,7 @@ func defaultRequestLoggerFactory(cfg *config.Config, configPath string) logging.
 	if dbPath := strings.TrimSpace(os.Getenv("CPA_REQUEST_LOG_DB")); dbPath != "" {
 		dbLogger, err := logging.NewSQLiteRequestLogger(dbPath)
 		if err == nil {
+			coreusage.RegisterNamedPlugin(callRecorderName, callRecorder{log: dbLogger}) // fork: request log calls
 			return dbLogger
 		}
 		log.Errorf("request log: %v; falling back to file request logging", err)
