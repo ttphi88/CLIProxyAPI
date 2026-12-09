@@ -220,13 +220,20 @@ func (s *Server) handleQuery(c *gin.Context) {
 	c.Data(http.StatusOK, contentType, out.Bytes())
 }
 
+// The hints that name a time bound. TestTimeBoundsMatchCallTS checks their
+// strftime format with the ones in docs.md.
+const (
+	deadlineHint = "Narrow it with a time range on ts, such as ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'), and aggregate with GROUP BY."
+	sqlErrorHint = "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%fZ', ...), not datetime()."
+)
+
 // queryFailed answers a failed query: 504 past the deadline, 400 for SQL that
 // SQLite or the guard refused, 500 otherwise.
 func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		abort(c, http.StatusGatewayTimeout, APIError{
 			Error: fmt.Sprintf("the query ran longer than %s and was stopped", s.queryTimeout),
-			Hint:  "Narrow it with a time range on ts, such as ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days'), and aggregate with GROUP BY.",
+			Hint:  deadlineHint,
 		})
 		return
 	}
@@ -237,7 +244,7 @@ func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 	case errors.Is(err, errTooManyColumns):
 		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "A result is limited to 64 columns. Select the columns you need instead of *, or split the query."})
 	case errors.As(err, &sqlErr):
-		hint := "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%SZ', ...), not datetime()."
+		hint := sqlErrorHint
 		switch sqlErr.Code {
 		case sqlite3.ErrAuth:
 			hint = "Only one SELECT over calls, threads, keys and requests is allowed; see GET /. count(*) of a grouped, recursive or MATERIALIZED WITH table is refused too (a plain one works): use count(<column>) instead, such as count(model)."
