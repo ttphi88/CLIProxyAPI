@@ -1043,3 +1043,74 @@ func TestUsageQueuePluginSerializesMeasurementsAndOmitsWhenEmpty(t *testing.T) {
 		requireMissingField(t, emptyPayload, "measurements")
 	})
 }
+
+// The feed's session_id and parent_session_id for the cases of
+// sdk/cliproxy/usage/session_ids_test.go: the answers the feed gave before
+// coreusage.SessionIDs took over its rule.
+func TestUsageQueuePluginSessionCases(t *testing.T) {
+	cases := []struct {
+		name                    string
+		headers                 http.Header
+		record                  coreusage.Record
+		wantSession, wantParent string
+	}{
+		{
+			name:        "Claude Code session header",
+			headers:     http.Header{"X-Claude-Code-Session-Id": {"3F2B6C1E-9A4D-4E7B-8C21-5D0F6A7B8C9D"}},
+			wantSession: "3f2b6c1e-9a4d-4e7b-8c21-5d0f6a7b8c9d",
+		},
+		{
+			name: "Codex session with a parent thread",
+			headers: http.Header{
+				"Session_id":               {"0199a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"},
+				"X-Codex-Parent-Thread-Id": {"0199a1b2-0000-7e5f-8a6b-7c8d9e0f1a2b"},
+			},
+			wantSession: "0199a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+			wantParent:  "0199a1b2-0000-7e5f-8a6b-7c8d9e0f1a2b",
+		},
+		{
+			name:        "record carries its own session",
+			headers:     http.Header{"X-Claude-Code-Session-Id": {"3f2b6c1e-9a4d-4e7b-8c21-5d0f6a7b8c9d"}},
+			record:      coreusage.Record{SessionID: "codex:01a07e72-c84d-7fd3-8207-d217b41cc649"},
+			wantSession: "01a07e72-c84d-7fd3-8207-d217b41cc649",
+		},
+		{
+			name: "record carries the header's session and no parent",
+			headers: http.Header{
+				"Session_id":               {"0199a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"},
+				"X-Codex-Parent-Thread-Id": {"0199a1b2-0000-7e5f-8a6b-7c8d9e0f1a2b"},
+			},
+			record:      coreusage.Record{SessionID: "codex:0199a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b"},
+			wantSession: "0199a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+			wantParent:  "0199a1b2-0000-7e5f-8a6b-7c8d9e0f1a2b",
+		},
+		{name: "no session anywhere"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withEnabledQueue(t, func() {
+				ctx := internallogging.WithRequestID(context.Background(), "session-case")
+				if info, ok := coresession.ExtractSessionInfo(c.headers, nil, nil); ok {
+					ctx = internallogging.WithClientRequestMetadata(ctx, internallogging.ClientRequestMetadata{
+						SessionID:       info.SessionID,
+						ParentSessionID: info.ParentSessionID,
+					})
+				}
+				record := c.record
+				record.Provider, record.Model, record.APIKey = "codex", "gpt-5.5", "test-key"
+				(&usageQueuePlugin{}).HandleUsage(ctx, record)
+				payload := popSinglePayload(t)
+				for field, want := range map[string]string{"session_id": c.wantSession, "parent_session_id": c.wantParent} {
+					raw, ok := payload[field]
+					if want == "" {
+						if ok {
+							t.Fatalf("%s = %s, want it omitted", field, raw)
+						}
+						continue
+					}
+					requireStringField(t, payload, field, want)
+				}
+			})
+		})
+	}
+}
