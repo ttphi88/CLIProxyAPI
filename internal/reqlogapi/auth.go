@@ -5,12 +5,20 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
 // wrongKeyDelay slows down guessing: a request with a wrong key waits this
-// long before its 401. There is no lockout.
-const wrongKeyDelay = 250 * time.Millisecond
+// long before its 401, and wrong keys wait their turn across the whole server,
+// so parallel guesses get no more than one answer per delay. There is no
+// lockout, and a per-address ban wouldn't help: behind tailscale serve every
+// client comes from 127.0.0.1. A variable so tests can shorten it.
+var wrongKeyDelay = 250 * time.Millisecond
+
+// wrongKeyTurn is held during one wrong key's delay. Requests with the right
+// key never touch it.
+var wrongKeyTurn sync.Mutex
 
 // ManagementKey is CPA's management key, read from the compose secret file.
 type ManagementKey struct{ secret []byte }
@@ -40,7 +48,9 @@ func requireKey(k ManagementKey, next http.Handler) http.Handler {
 			msg := "missing management key"
 			if sent {
 				msg = "wrong management key"
+				wrongKeyTurn.Lock()
 				time.Sleep(wrongKeyDelay)
+				wrongKeyTurn.Unlock()
 			}
 			writeError(w, http.StatusUnauthorized, APIError{Error: msg,
 				Hint: `Send the CPA management key on every /v1/ request: -H "Authorization: Bearer $CPA_MANAGEMENT_KEY".`})

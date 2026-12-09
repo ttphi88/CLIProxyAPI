@@ -92,7 +92,7 @@ func TestDocsSQLRuns(t *testing.T) {
 		t.Fatalf("found %d SQL blocks, want the chart example and 3 recipes", len(blocks))
 	}
 	for _, sql := range blocks {
-		if err := runQuery(context.Background(), srv.query, sql, FormatCSV, io.Discard); err != nil {
+		if _, err := runQuery(context.Background(), srv.query, sql, FormatCSV, io.Discard); err != nil {
 			t.Errorf("%v\n%s", err, sql)
 		}
 	}
