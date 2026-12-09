@@ -2,8 +2,6 @@ package logging
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net/url"
 	"sort"
@@ -27,7 +25,14 @@ const sqliteQueueSize = 32
 // enabled; writes happen on one background goroutine and never block a request.
 type SQLiteRequestLogger struct {
 	store *reqlogdb.Store
-	queue chan []*reqlogdb.Record // each batch is written in one transaction
+	queue chan writeBatch
+}
+
+// writeBatch is what the writer stores in one transaction: a request's rows,
+// or a usage record's calls.
+type writeBatch struct {
+	rows  []*reqlogdb.Record
+	calls []*reqlogdb.Call
 }
 
 // NewSQLiteRequestLogger opens the database at path and starts the writer.
@@ -36,16 +41,23 @@ func NewSQLiteRequestLogger(path string) (*SQLiteRequestLogger, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &SQLiteRequestLogger{store: store, queue: make(chan []*reqlogdb.Record, sqliteQueueSize)}
+	l := &SQLiteRequestLogger{store: store, queue: make(chan writeBatch, sqliteQueueSize)}
 	go l.writer()
 	log.Infof("request log: writing to SQLite database %s", path)
 	return l, nil
 }
 
 func (l *SQLiteRequestLogger) writer() {
-	for batch := range l.queue {
-		if err := l.store.InsertBatch(batch); err != nil {
-			log.Errorf("request log: %v; dropped %d row(s) of %s %s request_id=%s", err, len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
+	for b := range l.queue {
+		if batch := b.rows; len(batch) > 0 {
+			if err := l.store.InsertBatch(batch); err != nil {
+				log.Errorf("request log: %v; dropped %d row(s) of %s %s request_id=%s", err, len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
+			}
+		}
+		if len(b.calls) > 0 {
+			if err := l.store.InsertCalls(b.calls); err != nil {
+				log.Warnf("request log: %v; dropped %d call(s) of request_id=%s", err, len(b.calls), b.calls[0].RequestID)
+			}
 		}
 	}
 }
@@ -55,7 +67,7 @@ func (l *SQLiteRequestLogger) enqueue(r *reqlogdb.Record) { l.enqueueBatch([]*re
 // enqueueBatch queues records that are stored together or not at all.
 func (l *SQLiteRequestLogger) enqueueBatch(batch []*reqlogdb.Record) {
 	select {
-	case l.queue <- batch:
+	case l.queue <- writeBatch{rows: batch}:
 	default:
 		log.Warnf("request log: writer queue full, dropped %d row(s) of %s %s request_id=%s", len(batch), batch[0].Method, batch[0].URL, batch[0].RequestID)
 	}
@@ -216,11 +228,7 @@ func clientKeyHash(rawURL string, headers map[string][]string) string {
 			key = u.Query().Get("key")
 		}
 	}
-	if key == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])
+	return reqlogdb.KeyHash(key)
 }
 
 func maskURL(rawURL string) string {
