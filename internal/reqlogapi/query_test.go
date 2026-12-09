@@ -21,7 +21,7 @@ import (
 
 func queryJSON(t *testing.T, h http.Handler, statement string) (int, QueryResult, string) {
 	t.Helper()
-	code, body := do(t, h, http.MethodPost, "/v1/query", testKey, statement)
+	code, body := do(t, h, http.MethodPost, "/v1/query", statement)
 	var res QueryResult
 	if code == http.StatusOK {
 		if err := json.Unmarshal([]byte(body), &res); err != nil {
@@ -57,7 +57,7 @@ func TestQueryGuard(t *testing.T) {
 		"   ",
 	}
 	for _, s := range refused {
-		code, body := do(t, h, http.MethodPost, "/v1/query", testKey, s)
+		code, body := do(t, h, http.MethodPost, "/v1/query", s)
 		var e map[string]string
 		if code != http.StatusBadRequest || json.Unmarshal([]byte(body), &e) != nil || e["error"] == "" {
 			t.Errorf("%q: %d %s, want 400 with an error", s, code, body)
@@ -104,7 +104,7 @@ func TestQueryRowCaps(t *testing.T) {
 	if code != http.StatusOK || len(res.Rows) != 500 || !res.Truncated {
 		t.Fatalf("JSON: %d, %d rows, truncated %v (%.200s); want 500 rows, truncated", code, len(res.Rows), res.Truncated, body)
 	}
-	code, csvBody := do(t, h, http.MethodPost, "/v1/query?format=csv", testKey, rows600)
+	code, csvBody := do(t, h, http.MethodPost, "/v1/query?format=csv", rows600)
 	lines := strings.Split(strings.TrimSuffix(csvBody, "\n"), "\n")
 	if code != http.StatusOK || len(lines) != 601 || lines[0] != "i" || lines[600] != "600" {
 		t.Fatalf("CSV: %d, %d lines; want a header and 600 rows", code, len(lines))
@@ -120,7 +120,6 @@ func TestQueryTimeout(t *testing.T) {
 	defer cancel()
 	req := httptest.NewRequest(http.MethodPost, "/v1/query",
 		strings.NewReader("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n")).WithContext(ctx)
-	req.Header.Set("Authorization", "Bearer "+testKey)
 	w := httptest.NewRecorder()
 	start := time.Now()
 	h.ServeHTTP(w, req)
@@ -180,7 +179,6 @@ func TestPercentileInSQL(t *testing.T) {
 func query(t *testing.T, h http.Handler, format, statement string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/query?format="+format, strings.NewReader(statement))
-	req.Header.Set("Authorization", "Bearer "+testKey)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
@@ -298,7 +296,7 @@ func TestQueryRefusalHints(t *testing.T) {
 		"SELECT zeroblob(1000000)":                  {"256 KiB"},
 		"SELECT " + strings.Repeat("1, ", 64) + "1": {"64 columns"},
 	} {
-		code, body := do(t, h, http.MethodPost, "/v1/query", testKey, statement)
+		code, body := do(t, h, http.MethodPost, "/v1/query", statement)
 		var e APIError
 		if code != http.StatusBadRequest || json.Unmarshal([]byte(body), &e) != nil {
 			t.Errorf("%s: %d %s, want 400", statement, code, body)
@@ -344,13 +342,11 @@ func TestQueryRefusedReadHints(t *testing.T) {
 	srv, _ := newTestServer(t)
 	h := srv.Handler()
 	for statement, want := range map[string][]string{
-		"SELECT * FROM blobs":              {"main.blobs", "calls, requests, keys and threads", "/v1/requests/{id}/{part}"},
-		"SELECT name FROM sqlite_master":   {"main.sqlite_master", "calls, requests, keys and threads"},
-		"SELECT * FROM cpamp.usage_events": {"cpamp.usage_events", "calls, requests, keys and threads"},
-		"SELECT k.name AS kn FROM keys k JOIN api_key_aliases a ON a.api_key_hash = k.key_hash GROUP BY kn": {"k.name", "alias"},
-		"DELETE FROM calls": {"one SELECT", "count(<column>)"},
+		"SELECT * FROM blobs":            {"SQL can't read blobs.", "calls, requests, keys and threads", "/v1/requests/{id}/{part}"},
+		"SELECT name FROM sqlite_master": {"SQL can't read sqlite_master.name", "calls, requests, keys and threads"},
+		"DELETE FROM calls":              {"one SELECT", "count(<column>)"},
 	} {
-		code, body := do(t, h, http.MethodPost, "/v1/query", testKey, statement)
+		code, body := do(t, h, http.MethodPost, "/v1/query", statement)
 		var e APIError
 		if code != http.StatusBadRequest || json.Unmarshal([]byte(body), &e) != nil {
 			t.Errorf("%s: %d %s, want 400", statement, code, body)
@@ -366,13 +362,14 @@ func TestQueryRefusedReadHints(t *testing.T) {
 
 // CPAMP changes its schema while reqlog-api runs: a deferred index, a cleanup
 // table, a migration. SQLite rereads the schema, CPAMP's 66-column
-// usage_events included, on the next statement of each connection, and every
-// query must still answer. A WITH table may be wider than a result.
+// usage_events included, on key_names()' next read, and every query must
+// still answer. A WITH table may be wider than a result.
 func TestQuerySurvivesCPAMPSchemaChange(t *testing.T) {
-	dir := t.TempDir()
-	if _, err := fixture.Write(fixture.Options{Dir: dir, Anchor: time.Now(), Location: time.Local}); err != nil {
-		t.Fatal(err)
-	}
+	saved := keyNamesMaxAge
+	keyNamesMaxAge = 0
+	t.Cleanup(func() { keyNamesMaxAge = saved })
+	srv, dir := newFixtureServer(t)
+	h := srv.Handler()
 	usage, err := sql.Open("sqlite3", filepath.Join(dir, fixture.UsageFile))
 	if err != nil {
 		t.Fatal(err)
@@ -382,13 +379,6 @@ func TestQuerySurvivesCPAMPSchemaChange(t *testing.T) {
 	if err = usage.QueryRow("SELECT count(*) FROM pragma_table_info('usage_events')").Scan(&columns); err != nil || columns != 66 {
 		t.Fatalf("fixture usage_events has %d columns (%v), want CPAMP's 66", columns, err)
 	}
-	srv, err := New(Config{BaseURL: "http://reqlog.test", RequestLogPath: filepath.Join(dir, fixture.RequestLogFile),
-		UsagePath: filepath.Join(dir, fixture.UsageFile), Key: ManagementKey{secret: []byte(testKey)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = srv.Close() }()
-	h := srv.Handler()
 	wide := "WITH w AS (SELECT " + strings.Repeat("model AS m, ", 99) + "model FROM calls) SELECT count(model) FROM w"
 	statements := []string{"SELECT count(*) FROM keys", "SELECT count(*) FROM calls", "SELECT count(*) FROM requests", "SELECT count(*) FROM threads", wide}
 	run := func(when string) {
@@ -416,5 +406,102 @@ func TestQuerySurvivesCPAMPSchemaChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		run("after " + change[:min(len(change), 40)])
+	}
+}
+
+// newFixtureServer serves a fresh fixture and returns the fixture's folder.
+func newFixtureServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if _, err := fixture.Write(fixture.Options{Dir: dir, Anchor: time.Now(), Location: time.Local}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{BaseURL: "http://reqlog.test", RequestLogPath: filepath.Join(dir, fixture.RequestLogFile),
+		UsagePath: filepath.Join(dir, fixture.UsageFile)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv, dir
+}
+
+// SQL can't reach CPAMP's database: the query connection doesn't attach it,
+// and ATTACH stays refused. A USING or NATURAL join gets past the authorizer's
+// read checks, so with CPAMP attached the joins below read its settings table.
+func TestQueryCantReachCPAMP(t *testing.T) {
+	srv, dir := newFixtureServer(t)
+	h := srv.Handler()
+	for _, s := range []string{
+		"SELECT * FROM cpamp.settings",
+		"SELECT * FROM settings",
+		"SELECT * FROM api_key_aliases",
+		"SELECT key, value FROM (SELECT NULL AS key, NULL AS value WHERE 0) g FULL JOIN cpamp.settings USING (key, value)",
+		"SELECT key, value FROM (SELECT NULL AS key, NULL AS value WHERE 0) g FULL JOIN settings USING (key, value)",
+		"SELECT * FROM (SELECT NULL AS key, NULL AS value WHERE 0) g NATURAL FULL JOIN settings",
+		"SELECT alias FROM (SELECT NULL AS alias WHERE 0) g FULL JOIN api_key_aliases USING (alias)",
+		"ATTACH DATABASE 'file:" + filepath.Join(dir, fixture.UsageFile) + "?mode=ro' AS usage",
+	} {
+		code, body := do(t, h, http.MethodPost, "/v1/query", s)
+		if code != http.StatusBadRequest || strings.Contains(body, "not readable through reqlog-api") {
+			t.Errorf("%s: %d %s, want 400 without CPAMP's data", s, code, body)
+		}
+	}
+}
+
+// keys shows the dashboard's current names: a key renamed there shows its new
+// name once key_names() reads CPAMP again.
+func TestKeysFollowDashboardRenames(t *testing.T) {
+	saved := keyNamesMaxAge
+	keyNamesMaxAge = 0
+	t.Cleanup(func() { keyNamesMaxAge = saved })
+	srv, dir := newFixtureServer(t)
+	h := srv.Handler()
+	count := func(name string) string {
+		t.Helper()
+		code, res, body := queryJSON(t, h, "SELECT count(*) FROM keys WHERE name = '"+name+"'")
+		if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] == nil {
+			t.Fatalf("%d %s", code, body)
+		}
+		return *res.Rows[0][0]
+	}
+	if got := count(fixture.TeamA); got != "1" {
+		t.Fatalf("keys named %s: %s, want 1", fixture.TeamA, got)
+	}
+	usage, err := sql.Open("sqlite3", filepath.Join(dir, fixture.UsageFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = usage.Close() }()
+	if _, err = usage.Exec("UPDATE api_key_aliases SET alias = 'renamed' WHERE alias = ?", fixture.TeamA); err != nil {
+		t.Fatal(err)
+	}
+	if a, r := count(fixture.TeamA), count("renamed"); a != "0" || r != "1" {
+		t.Fatalf("after the rename: %s keys named %s and %s named renamed, want 0 and 1", a, fixture.TeamA, r)
+	}
+}
+
+// When key_names() can't read CPAMP, a query over keys gets 503 with a hint
+// that the statement is fine, and queries without keys still work.
+func TestQueryKeysUnavailable(t *testing.T) {
+	saved := keyNamesMaxAge
+	keyNamesMaxAge = 0
+	t.Cleanup(func() { keyNamesMaxAge = saved })
+	srv, dir := newFixtureServer(t)
+	h := srv.Handler()
+	usage, err := sql.Open("sqlite3", filepath.Join(dir, fixture.UsageFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = usage.Close() }()
+	if _, err = usage.Exec("ALTER TABLE api_key_aliases RENAME TO api_key_aliases_old"); err != nil {
+		t.Fatal(err)
+	}
+	code, body := do(t, h, http.MethodPost, "/v1/query", "SELECT name FROM keys")
+	var e APIError
+	if code != http.StatusServiceUnavailable || json.Unmarshal([]byte(body), &e) != nil || !strings.Contains(e.Hint, "statement is fine") {
+		t.Errorf("keys without CPAMP's table: %d %s, want 503 with a hint", code, body)
+	}
+	if code, _, body := queryJSON(t, h, "SELECT count(*) FROM calls"); code != http.StatusOK {
+		t.Errorf("calls without CPAMP's table: %d %s, want 200", code, body)
 	}
 }

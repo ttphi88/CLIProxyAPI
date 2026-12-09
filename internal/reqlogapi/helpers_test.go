@@ -12,8 +12,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/reqlogapi/fixture"
 )
 
-const testKey = "unit-test-management-key"
-
 // newTestServer serves a fresh fixture written around now.
 func newTestServer(t *testing.T) (*Server, *fixture.Expected) {
 	t.Helper()
@@ -26,7 +24,6 @@ func newTestServer(t *testing.T) (*Server, *fixture.Expected) {
 		BaseURL:        "http://reqlog.test",
 		RequestLogPath: filepath.Join(dir, fixture.RequestLogFile),
 		UsagePath:      filepath.Join(dir, fixture.UsageFile),
-		Key:            ManagementKey{secret: []byte(testKey)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -35,17 +32,14 @@ func newTestServer(t *testing.T) (*Server, *fixture.Expected) {
 	return srv, exp
 }
 
-// do sends a request through the server's handler; key "" sends none.
-func do(t *testing.T, h http.Handler, method, target, key, body string) (int, string) {
+// do sends a request through the server's handler.
+func do(t *testing.T, h http.Handler, method, target, body string) (int, string) {
 	t.Helper()
 	var r io.Reader
 	if body != "" {
 		r = bytes.NewBufferString(body)
 	}
 	req := httptest.NewRequest(method, target, r)
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w.Code, w.Body.String()

@@ -50,7 +50,9 @@ Every usage record CPA publishes, one per upstream model call, also becomes a ro
 
 `reqlog <db> backfill-calls <usage.sqlite>` copies CPAMP's usage events older than the first `calls` row into `calls`, in one transaction, and prints how many it inserted. A second run inserts nothing. Backfilled rows take CPAMP's normalized input columns and its `output_tokens` and `total_tokens` as CPAMP stored them.
 
-The read-only API for agents, `reqlog-api` (`internal/reqlogapi`, `cmd/reqlog-api`), serves SQL over `calls`, `requests` and two views, the turns of a thread with their content, and stored parts, behind the management key. Its page at `/` documents it. It reads `REQLOG_API_REQUEST_LOG`, `REQLOG_API_USAGE_DB` (CPAMP's database, for key names), `REQLOG_API_KEY_FILE`, `REQLOG_API_LISTEN` (default `:8319`), `REQLOG_API_BASE_URL` and optionally `REQLOG_API_DOCS` (a docs template). It opens both databases read-only; a WAL database it opens needs its writer running (or its `-wal` and `-shm` files present), because a reader in a read-only folder can't create them.
+The read-only API for agents, `reqlog-api` (`internal/reqlogapi`, `cmd/reqlog-api`), serves SQL over `calls`, `requests` and two views, the turns of a thread with their content, and stored parts. Its page at `/` documents it. It reads `REQLOG_API_REQUEST_LOG`, `REQLOG_API_USAGE_DB` (CPAMP's database, for key names), `REQLOG_API_LISTEN` (default `127.0.0.1:8319`; a container sets `:8319`), `REQLOG_API_BASE_URL` and optionally `REQLOG_API_DOCS` (a docs template). It opens both databases read-only; a WAL database it opens needs its writer running (or its `-wal` and `-shm` files present), because a reader in a read-only folder can't create them. SQL reads only the request log: the `keys` view gets CPAMP's key names from a function that reads them over a separate connection.
+
+`reqlog-api` has no authentication, and whoever reaches it reads every stored request. Publish it only on `127.0.0.1`, in front of access control such as a Tailscale Service whose grant names the allowed users. It refuses to start while the old `REQLOG_API_KEY_FILE` is set.
 
 ## Deduplication
 
