@@ -22,7 +22,7 @@ import (
 
 // Limits of /v1/query. CSV is meant for a file, so it allows far more rows.
 // The memory of one query is bounded by its result (maxResultBytes), its
-// values (maxValueBytes each, maxColumns per row) and percentile's values;
+// values (maxValueBytes each, maxColumns per result row) and percentile's values;
 // maxQueries of them run at once. Together that stays far below the 512 MB
 // the container gets.
 const (
@@ -31,7 +31,7 @@ const (
 	maxCSVRows          = 200_000
 	maxResultBytes      = 8 << 20   // the response body, either format
 	maxValueBytes       = 256 << 10 // SQLITE_LIMIT_LENGTH: any string, blob or row SQLite builds
-	maxColumns          = 64        // SQLITE_LIMIT_COLUMN: columns of a result or WITH table
+	maxColumns          = 64        // columns of a result, checked before its first row
 	maxPercentileValues = 100_000   // values one percentile(x, p) keeps
 	maxQueries          = 2         // open connections; more queries wait for one
 	queryTimeout        = 20 * time.Second
@@ -69,7 +69,7 @@ var queryDrivers atomic.Int64
 
 // openQueryDB opens requests.sqlite read-only for SQL from agents. Each
 // connection attaches CPAMP's usage.sqlite read-only as "cpamp", creates
-// publicViews, turns on query_only, sets the length and column limits,
+// publicViews, turns on query_only, sets the length limit,
 // registers percentile(x, p), and then installs authorize. It runs no
 // statement on either database file.
 func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
@@ -81,8 +81,10 @@ func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
 		if _, err := c.Exec(publicViews+"PRAGMA query_only = 1;", nil); err != nil {
 			return fmt.Errorf("create the public views: %w", err)
 		}
+		// No SQLITE_LIMIT_COLUMN: SQLite applies it to the schema too, and
+		// rereads CPAMP's 66-column usage_events whenever CPAMP changes its
+		// schema. runQuery checks a result's columns instead.
 		c.SetLimit(sqlite3.SQLITE_LIMIT_LENGTH, maxValueBytes)
-		c.SetLimit(sqlite3.SQLITE_LIMIT_COLUMN, maxColumns)
 		if err := c.RegisterAggregator("percentile", newPercentile, true); err != nil {
 			return err
 		}
@@ -180,6 +182,9 @@ func sqlNumber(v any) (float64, bool) {
 // errNotOneStatement is a body with no statement or more than one.
 var errNotOneStatement = errors.New("the body must hold exactly one SQL statement")
 
+// errTooManyColumns is a result with more than maxColumns columns.
+var errTooManyColumns = fmt.Errorf("a result has at most %d columns", maxColumns)
+
 // runQuery runs one statement and writes its rows to w in format f, and
 // reports whether it cut the result: JSON past maxJSONRows rows, CSV past
 // maxCSVRows, either past maxResultBytes, always at a whole row. A body with
@@ -199,6 +204,9 @@ func runQuery(ctx context.Context, db *sql.DB, statement string, f QueryFormat, 
 	columns, err := rows.Columns()
 	if err != nil {
 		return false, err
+	}
+	if len(columns) > maxColumns {
+		return false, fmt.Errorf("%w; this one has %d", errTooManyColumns, len(columns))
 	}
 	values := make([]any, len(columns))
 	ptrs := make([]any, len(columns))

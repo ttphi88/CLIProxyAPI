@@ -2,10 +2,12 @@ package reqlogapi
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/reqlogapi/fixture"
 )
 
 func queryJSON(t *testing.T, h http.Handler, statement string) (int, QueryResult, string) {
@@ -291,7 +295,8 @@ func TestQueryRefusalHints(t *testing.T) {
 	for statement, want := range map[string][]string{
 		"WITH x AS MATERIALIZED (SELECT model FROM calls) SELECT count(*) FROM x":               {"grouped", "MATERIALIZED", "count(<column>)"},
 		"WITH x AS (SELECT model, count(*) n FROM calls GROUP BY model) SELECT count(*) FROM x": {"grouped", "MATERIALIZED", "count(<column>)"},
-		"SELECT zeroblob(1000000)": {"256 KiB"},
+		"SELECT zeroblob(1000000)":                  {"256 KiB"},
+		"SELECT " + strings.Repeat("1, ", 64) + "1": {"64 columns"},
 	} {
 		code, body := do(t, h, http.MethodPost, "/v1/query", testKey, statement)
 		var e APIError
@@ -304,5 +309,60 @@ func TestQueryRefusalHints(t *testing.T) {
 				t.Errorf("%s: hint %q doesn't name %q", statement, e.Hint, w)
 			}
 		}
+	}
+}
+
+// CPAMP changes its schema while reqlog-api runs: a deferred index, a cleanup
+// table, a migration. SQLite rereads the schema, CPAMP's 66-column
+// usage_events included, on the next statement of each connection, and every
+// query must still answer. A WITH table may be wider than a result.
+func TestQuerySurvivesCPAMPSchemaChange(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := fixture.Write(fixture.Options{Dir: dir, Anchor: time.Now(), Location: time.Local}); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := sql.Open("sqlite3", filepath.Join(dir, fixture.UsageFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = usage.Close() }()
+	var columns int
+	if err = usage.QueryRow("SELECT count(*) FROM pragma_table_info('usage_events')").Scan(&columns); err != nil || columns != 66 {
+		t.Fatalf("fixture usage_events has %d columns (%v), want CPAMP's 66", columns, err)
+	}
+	srv, err := New(Config{BaseURL: "http://reqlog.test", RequestLogPath: filepath.Join(dir, fixture.RequestLogFile),
+		UsagePath: filepath.Join(dir, fixture.UsageFile), Key: ManagementKey{secret: []byte(testKey)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	h := srv.Handler()
+	wide := "WITH w AS (SELECT " + strings.Repeat("model AS m, ", 99) + "model FROM calls) SELECT count(model) FROM w"
+	statements := []string{"SELECT count(*) FROM keys", "SELECT count(*) FROM calls", "SELECT count(*) FROM requests", "SELECT count(*) FROM threads", wide}
+	run := func(when string) {
+		var wg sync.WaitGroup
+		for _, s := range statements {
+			for range maxQueries { // as many as there are connections
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if code, _, body := queryJSON(t, h, s); code != http.StatusOK {
+						t.Errorf("%s, %.40s: %d %.200s, want 200", when, s, code, body)
+					}
+				}()
+			}
+		}
+		wg.Wait()
+	}
+	run("before CPAMP's schema change")
+	for _, change := range []string{
+		"CREATE TABLE usage_derived_deferred_indexes (index_name text primary key)",
+		"CREATE INDEX idx_usage_events_model ON usage_events(model)",
+		"ALTER TABLE usage_events ADD COLUMN later_column text",
+	} {
+		if _, err = usage.Exec(change); err != nil {
+			t.Fatal(err)
+		}
+		run("after " + change[:min(len(change), 40)])
 	}
 }
