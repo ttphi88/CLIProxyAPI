@@ -2,10 +2,13 @@ package reqlogapi
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,5 +169,140 @@ func TestPercentileInSQL(t *testing.T) {
 	got := res.Rows[0]
 	if *got[0] != "1" || *got[1] != "2" || *got[2] != "4" || got[3] != nil {
 		t.Fatalf("got %s", body)
+	}
+}
+
+// query sends a statement to /v1/query and returns the whole response.
+func query(t *testing.T, h http.Handler, format, statement string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/query?format="+format, strings.NewReader(statement))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+// The documented byte cap of a result, either format.
+const documentedResultBytes = 8 << 20
+
+// Small queries that ask for huge values or results are refused or cut, and
+// none makes the server allocate anywhere near the 512 MB its container has.
+func TestQueryMemoryBounded(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	cases := []struct {
+		format, sql string
+		refused     bool // else cut at the byte cap
+	}{
+		{"json", "SELECT zeroblob(100000000)", true},
+		{"json", "SELECT hex(zeroblob(200000000))", true},
+		{"json", "SELECT zeroblob(20000000) AS z FROM calls LIMIT 5", true},
+		{"json", "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT percentile(x, 50) FROM c", true},
+		{"json", "SELECT " + strings.Repeat("1, ", 100) + "1", true},
+		{"csv", "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT 200000) SELECT printf('%.*c', 2000, 'x') || x FROM r", false},
+		{"json", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500) SELECT printf('%.*c', 200000, 'x') || i FROM n", false},
+	}
+	for _, c := range cases {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		w := query(t, h, c.format, c.sql)
+		elapsed := time.Since(start)
+		runtime.ReadMemStats(&after)
+		alloc := after.TotalAlloc - before.TotalAlloc
+		name := c.sql[:min(len(c.sql), 60)]
+		if c.refused {
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"error"`) {
+				t.Errorf("%s: %d (%d bytes), want 400 with an error", name, w.Code, w.Body.Len())
+			}
+		} else if w.Code != http.StatusOK || w.Body.Len() > documentedResultBytes || w.Header().Get("X-Truncated") != "true" {
+			t.Errorf("%s: %d, %d bytes, X-Truncated %q; want 200, at most %d bytes, X-Truncated true",
+				name, w.Code, w.Body.Len(), w.Header().Get("X-Truncated"), documentedResultBytes)
+		}
+		if alloc > 128<<20 || elapsed > 10*time.Second {
+			t.Errorf("%s: allocated %d MB in %s, want under 128 MB and 10s", name, alloc>>20, elapsed)
+		}
+	}
+	code, res, body := queryJSON(t, h, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500) SELECT printf('%.*c', 200000, 'x') || i FROM n")
+	if code != http.StatusOK || !res.Truncated || len(res.Rows) == 0 || len(res.Rows) >= 500 {
+		t.Errorf("JSON cut by bytes: %d, %d rows, truncated %v (%.100s); want some rows, fewer than 500, truncated", code, len(res.Rows), res.Truncated, body)
+	}
+}
+
+// A cut result says so in a header, CSV included; a whole one doesn't.
+func TestQueryTruncatedHeader(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	rowsN := func(n int) string {
+		return fmt.Sprintf("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) SELECT i FROM n", n)
+	}
+	for _, c := range []struct {
+		format string
+		rows   int
+		cut    bool
+		lines  int // CSV lines with the header, or JSON rows
+	}{
+		{"csv", 200_000, false, 200_001},
+		{"csv", 200_001, true, 200_001},
+		{"json", 500, false, 500},
+		{"json", 501, true, 500},
+	} {
+		w := query(t, h, c.format, rowsN(c.rows))
+		got := w.Header().Get("X-Truncated")
+		if w.Code != http.StatusOK || (got == "true") != c.cut {
+			t.Errorf("%s with %d rows: %d, X-Truncated %q, want cut %v", c.format, c.rows, w.Code, got, c.cut)
+		}
+		if c.format == "csv" {
+			if n := strings.Count(w.Body.String(), "\n"); n != c.lines {
+				t.Errorf("csv with %d rows: %d lines, want %d", c.rows, n, c.lines)
+			}
+		}
+	}
+}
+
+// Queries run on at most two connections; more wait for one.
+func TestQueryConnectionsBounded(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			query(t, h, "json", "SELECT count(*) FROM calls")
+		}()
+	}
+	wg.Wait()
+	if st := srv.query.Stats(); st.MaxOpenConnections != 2 || st.OpenConnections > 2 {
+		t.Fatalf("max open connections %d, open %d; want at most 2", st.MaxOpenConnections, st.OpenConnections)
+	}
+}
+
+// Refusals carry a hint about their actual cause: count(*) of a grouped or
+// MATERIALIZED WITH table (a plain one works), and a value over the length
+// limit.
+func TestQueryRefusalHints(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	if code, _, body := queryJSON(t, h, "WITH x AS (SELECT model FROM calls) SELECT count(*) FROM x"); code != http.StatusOK {
+		t.Errorf("count(*) of a plain WITH table: %d %s, want 200", code, body)
+	}
+	for statement, want := range map[string][]string{
+		"WITH x AS MATERIALIZED (SELECT model FROM calls) SELECT count(*) FROM x":               {"grouped", "MATERIALIZED", "count(<column>)"},
+		"WITH x AS (SELECT model, count(*) n FROM calls GROUP BY model) SELECT count(*) FROM x": {"grouped", "MATERIALIZED", "count(<column>)"},
+		"SELECT zeroblob(1000000)": {"256 KiB"},
+	} {
+		code, body := do(t, h, http.MethodPost, "/v1/query", testKey, statement)
+		var e APIError
+		if code != http.StatusBadRequest || json.Unmarshal([]byte(body), &e) != nil {
+			t.Errorf("%s: %d %s, want 400", statement, code, body)
+			continue
+		}
+		for _, w := range want {
+			if !strings.Contains(e.Hint, w) {
+				t.Errorf("%s: hint %q doesn't name %q", statement, e.Hint, w)
+			}
+		}
 	}
 }

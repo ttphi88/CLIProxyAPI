@@ -1,6 +1,7 @@
 package reqlogapi
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -20,11 +21,20 @@ import (
 )
 
 // Limits of /v1/query. CSV is meant for a file, so it allows far more rows.
+// The memory of one query is bounded by its result (maxResultBytes), its
+// values (maxValueBytes each, maxColumns per row) and percentile's values;
+// maxQueries of them run at once. Together that stays far below the 512 MB
+// the container gets.
 const (
-	maxSQLBytes  = 64 << 10
-	maxJSONRows  = 500
-	maxCSVRows   = 200_000
-	queryTimeout = 20 * time.Second
+	maxSQLBytes         = 64 << 10
+	maxJSONRows         = 500
+	maxCSVRows          = 200_000
+	maxResultBytes      = 8 << 20   // the response body, either format
+	maxValueBytes       = 256 << 10 // SQLITE_LIMIT_LENGTH: any string, blob or row SQLite builds
+	maxColumns          = 64        // SQLITE_LIMIT_COLUMN: columns of a result or WITH table
+	maxPercentileValues = 100_000   // values one percentile(x, p) keeps
+	maxQueries          = 2         // open connections; more queries wait for one
+	queryTimeout        = 20 * time.Second
 )
 
 // sqliteRecursive is SQLITE_RECURSIVE, which the driver doesn't export: the
@@ -59,8 +69,9 @@ var queryDrivers atomic.Int64
 
 // openQueryDB opens requests.sqlite read-only for SQL from agents. Each
 // connection attaches CPAMP's usage.sqlite read-only as "cpamp", creates
-// publicViews, registers percentile(x, p), turns on query_only, and then
-// installs authorize. It runs no statement on either database file.
+// publicViews, turns on query_only, sets the length and column limits,
+// registers percentile(x, p), and then installs authorize. It runs no
+// statement on either database file.
 func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
 	name := fmt.Sprintf("sqlite3-reqlogapi-%d", queryDrivers.Add(1))
 	sql.Register(name, &sqlite3.SQLiteDriver{ConnectHook: func(c *sqlite3.SQLiteConn) error {
@@ -70,6 +81,8 @@ func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
 		if _, err := c.Exec(publicViews+"PRAGMA query_only = 1;", nil); err != nil {
 			return fmt.Errorf("create the public views: %w", err)
 		}
+		c.SetLimit(sqlite3.SQLITE_LIMIT_LENGTH, maxValueBytes)
+		c.SetLimit(sqlite3.SQLITE_LIMIT_COLUMN, maxColumns)
 		if err := c.RegisterAggregator("percentile", newPercentile, true); err != nil {
 			return err
 		}
@@ -80,6 +93,7 @@ func openQueryDB(requestLogPath, usagePath string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(maxQueries)
 	if err = db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("open request log %s for queries: %w", requestLogPath, err)
@@ -113,7 +127,8 @@ func authorize(op int, table, column, database string) int {
 
 // percentile is the aggregate percentile(x, p): the nearest-rank p-th
 // percentile of x, p from 0 to 100. NULL values of x are skipped; with none
-// left the result is NULL. The driver hands over SQLite values as any.
+// left the result is NULL. It keeps at most maxPercentileValues values and
+// fails past them. The driver hands over SQLite values as any.
 type percentile struct {
 	xs []float64
 	p  float64
@@ -133,6 +148,9 @@ func (a *percentile) Step(x, p any) error {
 	xv, ok := sqlNumber(x)
 	if !ok {
 		return fmt.Errorf("percentile(x, p): x must be a number, got %v", x)
+	}
+	if len(a.xs) == maxPercentileValues {
+		return fmt.Errorf("percentile(x, p) takes at most %d values; narrow the rows with a time range on ts or GROUP BY", maxPercentileValues)
 	}
 	a.xs = append(a.xs, xv)
 	return nil
@@ -162,89 +180,166 @@ func sqlNumber(v any) (float64, bool) {
 // errNotOneStatement is a body with no statement or more than one.
 var errNotOneStatement = errors.New("the body must hold exactly one SQL statement")
 
-// runQuery runs one statement and writes its rows to w in format f. A body
-// with more than one statement fails before anything runs; the authorizer
-// fails any statement that isn't a SELECT over the documented names when
-// SQLite prepares it. The caller sets the deadline on ctx.
-func runQuery(ctx context.Context, db *sql.DB, statement string, f QueryFormat, w io.Writer) error {
-	statement, err := singleStatement(statement)
+// runQuery runs one statement and writes its rows to w in format f, and
+// reports whether it cut the result: JSON past maxJSONRows rows, CSV past
+// maxCSVRows, either past maxResultBytes, always at a whole row. A body with
+// more than one statement fails before anything runs; the authorizer fails
+// any statement that isn't a SELECT over the documented names when SQLite
+// prepares it. The caller sets the deadline on ctx.
+func runQuery(ctx context.Context, db *sql.DB, statement string, f QueryFormat, w io.Writer) (truncated bool, err error) {
+	statement, err = singleStatement(statement)
 	if err != nil {
-		return err
+		return false, err
 	}
 	rows, err := db.QueryContext(ctx, statement)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = rows.Close() }()
 	columns, err := rows.Columns()
 	if err != nil {
-		return err
+		return false, err
 	}
 	values := make([]any, len(columns))
 	ptrs := make([]any, len(columns))
 	for i := range values {
 		ptrs[i] = &values[i]
 	}
-	next := func() ([]*string, error) {
+	next := func() ([]*string, int, error) {
 		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out := make([]*string, len(values))
+		size := 0
 		for i, v := range values {
 			out[i] = sqlText(v)
+			if out[i] != nil {
+				size += len(*out[i])
+			}
 		}
-		return out, nil
+		return out, size, nil
 	}
-	switch f {
-	case FormatCSV:
-		cw := csv.NewWriter(w)
-		if err = cw.Write(columns); err != nil {
-			return err
+	budget := maxResultBytes
+	if f == FormatCSV {
+		truncated, err = writeCSV(rows, columns, next, budget, w)
+	} else {
+		truncated, err = writeJSONResult(rows, columns, next, budget, w)
+	}
+	if err != nil {
+		return false, err
+	}
+	return truncated, rows.Err()
+}
+
+// writeCSV writes the header and rows of a result, at most maxCSVRows rows
+// and budget bytes.
+func writeCSV(rows *sql.Rows, columns []string, next func() ([]*string, int, error), budget int, w io.Writer) (bool, error) {
+	var line bytes.Buffer
+	cw := csv.NewWriter(&line)
+	// write adds one record unless it would pass the budget.
+	write := func(record []string) (bool, error) {
+		line.Reset()
+		if err := cw.Write(record); err != nil {
+			return false, err
 		}
-		record := make([]string, len(columns))
-		for n := 0; n < maxCSVRows && rows.Next(); n++ {
-			row, errRow := next()
-			if errRow != nil {
-				return errRow
-			}
-			for i, v := range row {
-				record[i] = ""
-				if v != nil {
-					record[i] = *v
-				}
-			}
-			if err = cw.Write(record); err != nil {
-				return err
+		if cw.Flush(); cw.Error() != nil {
+			return false, cw.Error()
+		}
+		if line.Len() > budget {
+			return false, nil
+		}
+		budget -= line.Len()
+		_, err := w.Write(line.Bytes())
+		return true, err
+	}
+	if fits, err := write(columns); err != nil || !fits {
+		return !fits, err
+	}
+	record := make([]string, len(columns))
+	for n := 0; rows.Next(); n++ {
+		if n == maxCSVRows {
+			return true, nil
+		}
+		row, size, err := next()
+		if err != nil {
+			return false, err
+		}
+		if size > budget { // checked before encoding the row
+			return true, nil
+		}
+		for i, v := range row {
+			record[i] = ""
+			if v != nil {
+				record[i] = *v
 			}
 		}
-		if err = rows.Err(); err != nil {
-			return err
+		if fits, errWrite := write(record); errWrite != nil || !fits {
+			return !fits, errWrite
 		}
-		cw.Flush()
-		return cw.Error()
-	default:
-		result := QueryResult{Columns: columns, Rows: [][]*string{}}
-		for rows.Next() {
-			if len(result.Rows) == maxJSONRows {
-				result.Truncated = true
+	}
+	return false, nil
+}
+
+// writeJSONResult writes a QueryResult of at most maxJSONRows rows and budget bytes.
+// It encodes row by row, so a cut result costs no more than its budget.
+func writeJSONResult(rows *sql.Rows, columns []string, next func() ([]*string, int, error), budget int, w io.Writer) (bool, error) {
+	head, err := json.Marshal(columns)
+	if err != nil {
+		return false, err
+	}
+	var out bytes.Buffer
+	out.WriteString(`{"columns":`)
+	out.Write(head)
+	out.WriteString(`,"rows":[`)
+	const tail = `],"truncated":false}`
+	budget -= out.Len() + len(tail)
+	truncated := false
+	var row bytes.Buffer
+	for n := 0; rows.Next(); n++ {
+		if n == maxJSONRows {
+			truncated = true
+			break
+		}
+		values, size, errRow := next()
+		if errRow != nil {
+			return false, errRow
+		}
+		if size > budget { // checked before encoding the row
+			truncated = true
+			break
+		}
+		row.Reset()
+		if n > 0 {
+			row.WriteByte(',')
+		}
+		row.WriteByte('[')
+		for i, v := range values {
+			if i > 0 {
+				row.WriteByte(',')
+			}
+			if v == nil {
+				row.WriteString("null")
+				continue
+			}
+			data, errValue := json.Marshal(*v)
+			if errValue != nil {
+				return false, errValue
+			}
+			if row.Write(data); row.Len() > budget {
 				break
 			}
-			row, errRow := next()
-			if errRow != nil {
-				return errRow
-			}
-			result.Rows = append(result.Rows, row)
 		}
-		if err = rows.Err(); err != nil {
-			return err
+		row.WriteByte(']')
+		if row.Len() > budget {
+			truncated = true
+			break
 		}
-		data, errJSON := json.Marshal(result)
-		if errJSON != nil {
-			return errJSON
-		}
-		_, err = w.Write(data)
-		return err
+		budget -= row.Len()
+		out.Write(row.Bytes())
 	}
+	out.WriteString(`],"truncated":` + strconv.FormatBool(truncated) + `}`)
+	_, err = w.Write(out.Bytes())
+	return truncated, err
 }
 
 // sqlText is a SQLite value as text, or nil for NULL.

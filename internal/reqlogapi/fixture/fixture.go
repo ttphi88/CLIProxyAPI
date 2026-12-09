@@ -286,7 +286,9 @@ const (
 
 // messagesThread adds a Claude Code style thread of n calls on /v1/messages:
 // most calls end in a tool call answered by a tool result, every fourth in a
-// text reply answered by a user message.
+// text reply answered by a user message. Every fifth request row lies in its
+// call's millisecond, after the call's stored ts: calls.ts keeps milliseconds
+// and requests.ts keeps more, so the stored call can look older than its row.
 func (g *gen) messagesThread(key, model, session, parent string, start time.Time, n int) {
 	history := []string{`{"role":"user","content":"Start the fixture task for this thread: read the notes and plan the steps."}`}
 	t := start
@@ -307,7 +309,11 @@ func (g *gen) messagesThread(key, model, session, parent string, start time.Time
 		}
 		tokens, raw := claudeTokens(g, i)
 		requestID := g.newRequestID()
-		g.request(&reqlogdb.Record{Time: t, Duration: latency + 10*time.Millisecond, RequestID: requestID, Method: "POST", URL: "/v1/messages",
+		rowTime := t
+		if i%5 == 0 {
+			rowTime = callTime.Truncate(time.Millisecond).Add(300 * time.Microsecond)
+		}
+		g.request(&reqlogdb.Record{Time: rowTime, Duration: latency + 10*time.Millisecond, RequestID: requestID, Method: "POST", URL: "/v1/messages",
 			Status: 200, Model: model, KeyHash: reqlogdb.KeyHash(clientKey(key)), Headers: headers(clientKey(key), "X-Claude-Code-Session-Id", session),
 			Body: []byte(body), Response: anthropicSSE(model, block, tokens)})
 		g.call(&reqlogdb.Call{Time: callTime, RequestID: requestID, SessionID: session, ParentSessionID: parent, KeyHash: reqlogdb.KeyHash(clientKey(key)),
@@ -477,7 +483,8 @@ type wsTurn struct {
 // WS row per turn, all with the connection's request_id, as the WebSocket
 // turn log stores them. Turns after the first send previous_response_id and
 // only their new item. The rows of turns 2 and 3 fall in the same second,
-// turn 2's on the whole second, so their ts text sorts the wrong way.
+// turn 2's on the whole second, so their ts text sorts the wrong way. The rows
+// of turns 3 and 4 lie in their call's millisecond, after the call's stored ts.
 func (g *gen) wsThread(key string, start time.Time) {
 	const model = "gpt-5.5"
 	session := g.newSession()
@@ -494,10 +501,10 @@ func (g *gen) wsThread(key string, start time.Time) {
 		{row: 7 * time.Second, call: 7050 * time.Millisecond, latency: 150 * time.Millisecond,
 			input: functionOutput("call_ws_1", listOut), output: messageItem("The project has a README, a main package and generated tests."),
 			want: []Item{{Kind: "tool_result", Text: listOut}}},
-		{row: 7450 * time.Millisecond, call: 7500 * time.Millisecond, latency: 2 * time.Second,
+		{row: 7500*time.Millisecond + 250*time.Microsecond, call: 7500 * time.Millisecond, latency: 2 * time.Second,
 			input: userItem("ok, now open main.go"), output: functionCall("call_ws_3", "cat main.go"),
 			want: []Item{{Kind: "user_text", Text: "ok, now open main.go"}}},
-		{row: 11 * time.Second, call: 11040 * time.Millisecond, latency: 4 * time.Second,
+		{row: 11040*time.Millisecond + 400*time.Microsecond, call: 11040 * time.Millisecond, latency: 4 * time.Second,
 			input: functionOutput("call_ws_3", mainOut), output: messageItem("main.go prints one line."),
 			want: []Item{{Kind: "tool_result", Text: mainOut}}},
 		{row: 95 * time.Second, call: 95030 * time.Millisecond, latency: 2500 * time.Millisecond,
