@@ -31,7 +31,7 @@ curl -sS -H "Authorization: Bearer $CPA_MANAGEMENT_KEY" \
 SELECT date(c.ts, 'localtime') AS day, c.model, sum(c.total_tokens) AS tokens
 FROM calls c JOIN keys k USING (key_hash)
 WHERE k.name = 'team-a'
-  AND c.ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')
+  AND c.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
 GROUP BY day, c.model
 ORDER BY day, c.model
 SQL
@@ -54,7 +54,7 @@ Errors return JSON `{"error": "...", "hint": "..."}` with status 400, 401, 404 o
 
 The SQL dialect is SQLite. Times are UTC text in RFC 3339, such as `2026-12-09T01:39:15.577Z`.
 
-- Compare times with `strftime('%Y-%m-%dT%H:%M:%SZ', ...)`. Don't compare with `datetime(...)`: its output has a space instead of `T` and compares wrongly as text.
+- Compare times with `strftime('%Y-%m-%dT%H:%M:%fZ', ...)`. It gives the 24-character form of `calls.ts`, so text order is time order. Don't compare with `datetime(...)`: its output has a space instead of `T` and compares wrongly as text.
 - Group by local day with `date(ts, 'localtime')`. Local time is the server's time zone, `{{.TimeZone}}`.
 - `percentile(x, p)` is an aggregate for the p-th percentile, p from 0 to 100.
 - `count(*)` of a grouped, recursive or `MATERIALIZED` `WITH` table is refused; a plain `WITH` table works. Use `count(<column>)` instead, such as `count(model)`.
@@ -78,7 +78,7 @@ SELECT CASE WHEN calls = 1 THEN '1' WHEN calls <= 5 THEN '2-5' WHEN calls <= 25 
             WHEN calls <= 100 THEN '26-100' ELSE '100+' END AS size,
        count(*) AS threads
 FROM threads t JOIN keys k USING (key_hash)
-WHERE k.name = 'team-a' AND t.first_ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days')
+WHERE k.name = 'team-a' AND t.first_ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 days')
 GROUP BY size
 ```
 
@@ -86,7 +86,7 @@ Latency per model today:
 
 ```sql
 SELECT model, count(*) AS calls, percentile(latency_ms, 50) AS p50_ms, percentile(latency_ms, 95) AS p95_ms
-FROM calls WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', 'localtime', 'start of day', 'utc')
+FROM calls WHERE ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', 'utc')
 GROUP BY model
 ```
 
