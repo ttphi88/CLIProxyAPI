@@ -32,14 +32,14 @@ const hiddenColumnMeaning = "Always NULL in SQL. Read it decoded with `GET /v1/r
 // schemaDocs is the schema section of the docs, in the order shown: calls,
 // threads, keys, requests.
 var schemaDocs = []TableDoc{
-	{Name: "calls", Meaning: "Table, written by CPA. One row per upstream model call.", Columns: []ColumnDoc{
+	{Name: "calls", Meaning: "Table, written by CPA. One row per upstream model call. Older calls can be copied in once from the dashboard's usage events, with the same columns; `SELECT min(ts) FROM calls` shows where the data starts.", Columns: []ColumnDoc{
 		{"id", "Row id; the turns endpoint calls it `call_id`."},
 		{"ts", "When CPA started the call, UTC, always 24 characters: `2026-12-09T01:39:15.577Z`."},
 		{"request_id", "The client request; equals `requests.request_id`. All calls of one Codex WebSocket connection share it."},
 		{"session_id", "The thread: the client's session id as a UUID. NULL when the client sent none."},
 		{"parent_session_id", "The thread that started this one, for a subagent's thread; else NULL."},
 		{"key_hash", "sha256 hex of the client key. Join `keys` for its name."},
-		{"model", "The model the client asked for."},
+		{"model", "The model name the client sent. A name such as `team/claude-haiku-5-5` asks for the credentials with the prefix `team`; `substr(model, instr(model, '/') + 1)` drops the prefix."},
 		{"provider", "The upstream provider type, such as `claude`, `codex` or `gemini`."},
 		{"stream", "1 for a streamed call, else 0."},
 		{"input_tokens", "All input tokens, the same way for every provider: uncached + cache read + cache write."},

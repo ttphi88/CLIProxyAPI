@@ -220,12 +220,30 @@ func (s *Server) handleQuery(c *gin.Context) {
 	c.Data(http.StatusOK, contentType, out.Bytes())
 }
 
-// The hints that name a time bound. TestTimeBoundsMatchCallTS checks their
-// strftime format with the ones in docs.md.
+// Hints for failed queries. TestTimeBoundsMatchCallTS checks the strftime
+// formats in deadlineHint and sqlErrorHint with the ones in docs.md.
 const (
-	deadlineHint = "Narrow it with a time range on ts, such as ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'), and aggregate with GROUP BY."
-	sqlErrorHint = "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%fZ', ...), not datetime()."
+	deadlineHint  = "Narrow it with a time range on ts, such as ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'), and aggregate with GROUP BY."
+	sqlErrorHint  = "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%fZ', ...), not datetime()."
+	statementHint = "Only one SELECT over calls, threads, keys and requests is allowed; see GET /. count(*) of a grouped, recursive or MATERIALIZED WITH table is refused too (a plain one works): use count(<column>) instead, such as count(model)."
 )
+
+// refusalHint explains a refusal by the authorizer. SQLite names a refused
+// read "access to <database>.<table>.<column> is prohibited"; a refused
+// statement, or count(*) of a WITH table, is only "not authorized".
+func refusalHint(msg string) string {
+	name, hasPrefix := strings.CutPrefix(msg, "access to ")
+	name, hasSuffix := strings.CutSuffix(name, " is prohibited")
+	if !hasPrefix || !hasSuffix {
+		return statementHint
+	}
+	database, rest, _ := strings.Cut(name, ".")
+	table, _, _ := strings.Cut(rest, ".")
+	if readableTables[table] == "temp" {
+		return fmt.Sprintf("SQLite reported the view %s in database %s, which it does for a GROUP BY alias of a view column in some joins. Group by the column itself, such as k.name or t.models, instead of its alias.", table, database)
+	}
+	return fmt.Sprintf("SQL can't read %s. It can read calls, requests, keys and threads, as GET / describes. Read request content with the turns endpoint or /v1/requests/{id}/{part}.", name)
+}
 
 // queryFailed answers a failed query: 504 past the deadline, 400 for SQL that
 // SQLite or the guard refused, 500 otherwise.
@@ -247,7 +265,7 @@ func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 		hint := sqlErrorHint
 		switch sqlErr.Code {
 		case sqlite3.ErrAuth:
-			hint = "Only one SELECT over calls, threads, keys and requests is allowed; see GET /. count(*) of a grouped, recursive or MATERIALIZED WITH table is refused too (a plain one works): use count(<column>) instead, such as count(model)."
+			hint = refusalHint(err.Error())
 		case sqlite3.ErrTooBig:
 			hint = "A string or blob in a query is limited to 256 KiB. Aggregate in SQL, or read content with the turns endpoint or /v1/requests/{id}/{part}."
 		}

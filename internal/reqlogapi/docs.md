@@ -31,13 +31,13 @@ curl -sS -H "Authorization: Bearer $CPA_MANAGEMENT_KEY" \
 SELECT date(c.ts, 'localtime') AS day, c.model, sum(c.total_tokens) AS tokens
 FROM calls c JOIN keys k USING (key_hash)
 WHERE k.name = 'team-a'
-  AND c.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+  AND c.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', '-6 days', 'utc')
 GROUP BY day, c.model
 ORDER BY day, c.model
 SQL
 ```
 
-Then plot `tokens.csv` with a script.
+The range starts at a local midnight, so it holds today and 6 whole days before it. Then plot `tokens.csv` with a script.
 
 ## Endpoints
 
@@ -56,6 +56,7 @@ The SQL dialect is SQLite. Times are UTC text in RFC 3339, such as `2026-12-09T0
 
 - Compare times with `strftime('%Y-%m-%dT%H:%M:%fZ', ...)`. It gives the 24-character form of `calls.ts`, so text order is time order. Don't compare with `datetime(...)`: its output has a space instead of `T` and compares wrongly as text.
 - Group by local day with `date(ts, 'localtime')`. Local time is the server's time zone, `{{.TimeZone}}`.
+- Start a range of days at a local midnight, so its first day is whole: `strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', '-6 days', 'utc')` is the start of the day 6 days before today. `'now', '-7 days'` starts in the middle of a day.
 - `percentile(x, p)` is an aggregate for the p-th percentile, p from 0 to 100.
 - `count(*)` of a grouped, recursive or `MATERIALIZED` `WITH` table is refused; a plain `WITH` table works. Use `count(<column>)` instead, such as `count(model)`.
 
@@ -70,6 +71,16 @@ A thread with one call is usually a side call that a client makes on its own, su
 SQL can't read content; use the turns endpoint or `/v1/requests/{id}/{part}`. Each turn has `gap_before_ms`, the time since the previous turn ended, and `gap_kind`: `tool` when the turn starts with tool results, `user` when it starts with a user message.
 
 ## Recipes
+
+Keys and their calls in the last 7 days. One person can have several keys, such as one per machine, so look for theirs by name here first:
+
+```sql
+SELECT k.name, count(c.id) AS calls, coalesce(sum(c.total_tokens), 0) AS tokens
+FROM keys k LEFT JOIN calls c ON c.key_hash = k.key_hash
+  AND c.ts >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+GROUP BY k.key_hash, k.name
+ORDER BY tokens DESC, k.name
+```
 
 Threads of a key in the last 3 days, by size:
 
