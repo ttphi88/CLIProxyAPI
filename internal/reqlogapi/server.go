@@ -234,6 +234,8 @@ func (s *Server) queryFailed(c *gin.Context, ctx context.Context, err error) {
 	switch {
 	case errors.Is(err, errNotOneStatement):
 		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "Send one SELECT statement as the body."})
+	case errors.Is(err, errTooManyColumns):
+		abort(c, http.StatusBadRequest, APIError{Error: err.Error(), Hint: "A result is limited to 64 columns. Select the columns you need instead of *, or split the query."})
 	case errors.As(err, &sqlErr):
 		hint := "See the schema at GET /. Compare times with strftime('%Y-%m-%dT%H:%M:%SZ', ...), not datetime()."
 		switch sqlErr.Code {
