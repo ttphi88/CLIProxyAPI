@@ -327,7 +327,7 @@ func TestWSTurnSplitDoesNotCopyTimeline(t *testing.T) {
 		b.WriteString(wsEvent(ts.Add(500*time.Millisecond).Format(time.RFC3339Nano), "response", `{"type":"response.completed","pad":"`+pad+`"}`) + "\n")
 	}
 	timeline := []byte(strings.TrimSpace(b.String()))
-	l := &SQLiteRequestLogger{queue: make(chan []*reqlogdb.Record, 1)} // no writer: the batch stays queued
+	l := &SQLiteRequestLogger{queue: make(chan writeBatch, 1)} // no writer: the batch stays queued
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -335,7 +335,7 @@ func TestWSTurnSplitDoesNotCopyTimeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.ReadMemStats(&after)
-	batch := <-l.queue
+	batch := (<-l.queue).rows
 	if len(batch) != 2001 {
 		t.Fatalf("batch has %d rows, want 2001", len(batch))
 	}
