@@ -2,6 +2,7 @@ package reqlogapi
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"github.com/MoeForge/moego/regexp"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/reqlogdb"
 )
 
 // Every column of every documented table and view has a schemaDocs entry, and
@@ -170,5 +173,31 @@ func TestV1NeedsTheKey(t *testing.T) {
 	}
 	if s := fmt.Sprintf("%v %+v %#v", srv.key, Config{Key: srv.key}, srv.key); strings.Contains(s, testKey) {
 		t.Errorf("formatting the key prints it: %s", s)
+	}
+}
+
+// Every strftime time bound in docs.md and the error hints has the
+// fixed-width form of calls.ts, so a bound keeps the calls of its own second.
+// Without milliseconds, "06:55:00Z" sorts after "06:55:00.004Z".
+func TestTimeBoundsMatchCallTS(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	text := embeddedDocs + "\n" + deadlineHint + "\n" + sqlErrorHint
+	bounds := regexp.MustCompile(`strftime\('([^']*%H[^']*)'`).FindAllStringSubmatch(text, -1)
+	if len(bounds) < 6 {
+		t.Fatalf("found %d strftime time bounds, want the 4 in docs.md and the 2 hints", len(bounds))
+	}
+	const call = "2026-12-09T06:55:00.004Z"
+	for _, m := range bounds {
+		var bound string
+		if err := db.QueryRow("SELECT strftime(?, '2026-12-09 06:55:00')", m[1]).Scan(&bound); err != nil {
+			t.Fatal(err)
+		}
+		if len(bound) != len(reqlogdb.CallTimeLayout) || bound > call {
+			t.Errorf("strftime('%s') gives %q: a call at %s, in the bound's own second, sorts before it", m[1], bound, call)
+		}
 	}
 }
