@@ -39,6 +39,19 @@ The `GET` row and its turn rows are written in one transaction. A timeline whose
 
 This works whatever `request-log` says: the middleware marks every request the SQLite logger records, and the WebSocket handler keeps its timeline for marked requests (hooks marked `// fork: ws turn log`). The timeline stays in memory until the connection closes; `CPA_RESPONSES_WS_IDLE_TIMEOUT` ends idle connections.
 
+## Calls
+
+Every usage record CPA publishes, one per upstream model call, also becomes a row of the `calls` table: time (`ts`, fixed-width UTC such as `2026-12-09T01:39:15.577Z`, so text order is time order), `request_id`, session and parent session, `key_hash`, model, provider, stream flag, tokens, latency, time to first token, and failure with the upstream status. A usage plugin registered by name when `CPA_REQUEST_LOG_DB` is set builds the rows (`internal/api/request_log_calls.go`, hook marked `// fork: request log calls`), and they go through the same writer queue as request rows.
+
+- Sessions follow `coreusage.SessionIDs`, the rule the Redis usage feed to CPAMP uses, so CPAMP's events and the calls name the same thread.
+- Tokens follow `coreusage.EnsureTokenBreakdownForProvider`, the same for every provider: `input_tokens` = `uncached_input_tokens` + `cache_read_tokens` + `cache_write_tokens`, and `output_tokens` includes `reasoning_tokens`.
+- `request_id` equals the `requests` row's. The calls of a Responses WebSocket share the connection's `request_id`; a call belongs to the `WS` turn row with the latest `ts` at or before its own (compare parsed times: `requests.ts` trims trailing zeros, so its text order can be wrong within a second).
+- A call whose queue slot is taken is dropped with a warning, like a request row, so counts can differ slightly from CPAMP's.
+
+`reqlog <db> backfill-calls <usage.sqlite>` copies CPAMP's usage events older than the first `calls` row into `calls`, in one transaction, and prints how many it inserted. A second run inserts nothing. Backfilled rows take CPAMP's normalized input columns and its `output_tokens` and `total_tokens` as CPAMP stored them.
+
+The read-only API for agents, `reqlog-api` (`internal/reqlogapi`, `cmd/reqlog-api`), serves SQL over `calls`, `requests` and two views, the turns of a thread with their content, and stored parts, behind the management key. Its page at `/` documents it. It reads `REQLOG_API_REQUEST_LOG`, `REQLOG_API_USAGE_DB` (CPAMP's database, for key names), `REQLOG_API_KEY_FILE`, `REQLOG_API_LISTEN` (default `:8319`), `REQLOG_API_BASE_URL` and optionally `REQLOG_API_DOCS` (a docs template). It opens both databases read-only; a WAL database it opens needs its writer running (or its `-wal` and `-shm` files present), because a reader in a read-only folder can't create them.
+
 ## Deduplication
 
 Clients resend the whole conversation on every turn. The logger cuts a JSON body into a head plus parts: `system`, `tools`, `instructions` and `systemInstruction` whole, and each element of `messages`, `input` and `contents`. Each part is stored once in `blobs`, keyed by its sha256 (first 16 bytes). A request row keeps the head and the list of part hashes. On 3,490 real Claude Code requests (1.38 GB of bodies) the database was 50 MB.
