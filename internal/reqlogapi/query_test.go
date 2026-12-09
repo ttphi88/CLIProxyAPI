@@ -312,6 +312,58 @@ func TestQueryRefusalHints(t *testing.T) {
 	}
 }
 
+// An alias of a keys or threads column works in GROUP BY, HAVING and ORDER BY
+// when the view is joined with a main table. SQLite reports the alias's
+// column read in the other table's database, main, instead of temp.
+func TestQueryViewColumnAliases(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	for alias, plain := range map[string]string{
+		"SELECT k.name AS kn, count(c.id) AS n FROM calls c JOIN keys k USING (key_hash) GROUP BY kn ORDER BY kn":                                              "SELECT k.name, count(c.id) FROM calls c JOIN keys k USING (key_hash) GROUP BY k.name ORDER BY k.name",
+		"SELECT k.name AS kn, count(c.id) AS n FROM keys k JOIN calls c USING (key_hash) GROUP BY kn HAVING n > 0 ORDER BY kn":                                 "SELECT k.name, count(c.id) FROM keys k JOIN calls c USING (key_hash) GROUP BY k.name HAVING count(c.id) > 0 ORDER BY k.name",
+		"SELECT t.models AS m, count(c.id) AS n FROM calls c JOIN threads t USING (session_id) GROUP BY m ORDER BY m":                                          "SELECT t.models, count(c.id) FROM calls c JOIN threads t USING (session_id) GROUP BY t.models ORDER BY t.models",
+		"SELECT k.name AS kn, count(r.id) AS n FROM requests r JOIN calls c USING (request_id) JOIN keys k ON k.key_hash = c.key_hash GROUP BY kn ORDER BY kn": "SELECT k.name, count(r.id) FROM requests r JOIN calls c USING (request_id) JOIN keys k ON k.key_hash = c.key_hash GROUP BY k.name ORDER BY k.name",
+	} {
+		code, got, body := queryJSON(t, h, alias)
+		if code != http.StatusOK {
+			t.Errorf("%s: %d %s, want 200", alias, code, body)
+			continue
+		}
+		_, want, _ := queryJSON(t, h, plain)
+		g, _ := json.Marshal(got.Rows)
+		w, _ := json.Marshal(want.Rows)
+		if len(got.Rows) == 0 || string(g) != string(w) {
+			t.Errorf("%s: rows %s, want %s", alias, g, w)
+		}
+	}
+}
+
+// A refused read names what was refused and what SQL may read, and the
+// guard's other refusals keep the hint about statements and WITH tables.
+func TestQueryRefusedReadHints(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	for statement, want := range map[string][]string{
+		"SELECT * FROM blobs":              {"main.blobs", "calls, requests, keys and threads", "/v1/requests/{id}/{part}"},
+		"SELECT name FROM sqlite_master":   {"main.sqlite_master", "calls, requests, keys and threads"},
+		"SELECT * FROM cpamp.usage_events": {"cpamp.usage_events", "calls, requests, keys and threads"},
+		"SELECT k.name AS kn FROM keys k JOIN api_key_aliases a ON a.api_key_hash = k.key_hash GROUP BY kn": {"k.name", "alias"},
+		"DELETE FROM calls": {"one SELECT", "count(<column>)"},
+	} {
+		code, body := do(t, h, http.MethodPost, "/v1/query", testKey, statement)
+		var e APIError
+		if code != http.StatusBadRequest || json.Unmarshal([]byte(body), &e) != nil {
+			t.Errorf("%s: %d %s, want 400", statement, code, body)
+			continue
+		}
+		for _, w := range want {
+			if !strings.Contains(e.Hint, w) {
+				t.Errorf("%s: hint %q doesn't name %q", statement, e.Hint, w)
+			}
+		}
+	}
+}
+
 // CPAMP changes its schema while reqlog-api runs: a deferred index, a cleanup
 // table, a migration. SQLite rereads the schema, CPAMP's 66-column
 // usage_events included, on the next statement of each connection, and every

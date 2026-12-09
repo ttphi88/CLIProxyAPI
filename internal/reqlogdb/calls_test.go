@@ -159,3 +159,22 @@ func TestOpenReadOnlyFailsOnMissingFile(t *testing.T) {
 		t.Fatalf("stat after OpenReadOnly: %v", err)
 	}
 }
+
+// reqlogapi's SQL guard reads its TEMP views keys and threads also when SQLite
+// reports them in database main, which it does for a GROUP BY alias of a view
+// column joined with a main table. That is safe only while the request log
+// has no table, view or index of either name.
+func TestSchemaLeavesKeysAndThreadsToTheAPIViews(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "log.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	var n int
+	if err = s.DB().QueryRow("SELECT count(name) FROM sqlite_master WHERE lower(name) IN ('keys', 'threads')").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("the request log has %d objects named keys or threads; reqlogapi's guard would let SQL read them", n)
+	}
+}

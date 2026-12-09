@@ -65,6 +65,17 @@ var readableTables = map[string]string{
 	"calls": "main", "requests": "main", "api_key_aliases": "cpamp", "keys": "temp", "threads": "temp",
 }
 
+// A read of a TEMP view may also come with database main: SQLite reports a
+// GROUP BY alias of a view column, joined with a main table, in the other
+// table's database. The request log has no table, view or index named keys or
+// threads (reqlogdb's TestSchemaLeavesKeysAndThreadsToTheAPIViews), so such a
+// read is always the view. The same report in database cpamp stays denied,
+// because CPAMP's schema isn't ours.
+func readableIn(table, database string) bool {
+	want, listed := readableTables[table]
+	return listed && (database == want || want == "temp" && database == "main")
+}
+
 var queryDrivers atomic.Int64
 
 // openQueryDB opens requests.sqlite read-only for SQL from agents. Each
@@ -114,9 +125,9 @@ func authorize(op int, table, column, database string) int {
 	case sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqliteRecursive:
 		return sqlite3.SQLITE_OK
 	case sqlite3.SQLITE_READ:
-		want, listed := readableTables[table]
+		_, listed := readableTables[table]
 		wholeTable := database == "" && column == "" // count(*) of a whole table names no database
-		if !listed || (database != want && !wholeTable) {
+		if !listed || (!readableIn(table, database) && !wholeTable) {
 			return sqlite3.SQLITE_DENY
 		}
 		if table == "requests" && hiddenColumns[column] {
