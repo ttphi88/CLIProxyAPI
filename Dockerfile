@@ -15,7 +15,8 @@ ARG COMMIT=none
 ARG BUILD_DATE=unknown
 
 RUN CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -ldflags="-s -w -X 'main.Version=${VERSION}' -X 'main.Commit=${COMMIT}' -X 'main.BuildDate=${BUILD_DATE}'" -o ./CLIProxyAPI ./cmd/server/ \
- && CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -ldflags="-s -w" -o ./reqlog ./cmd/reqlog/
+ && CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -ldflags="-s -w" -o ./reqlog ./cmd/reqlog/ \
+ && CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -ldflags="-s -w" -o ./reqlog-api ./cmd/reqlog-api/
 
 FROM debian:bookworm
 
@@ -26,6 +27,8 @@ RUN mkdir /CLIProxyAPI
 COPY --from=builder ./app/CLIProxyAPI /CLIProxyAPI/CLIProxyAPI
 
 COPY --from=builder ./app/reqlog /usr/local/bin/reqlog
+
+COPY --from=builder ./app/reqlog-api /usr/local/bin/reqlog-api
 
 COPY config.example.yaml /CLIProxyAPI/config.example.yaml
 
