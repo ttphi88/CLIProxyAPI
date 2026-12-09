@@ -9,7 +9,6 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
-	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -94,19 +93,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	responseServiceTier := strings.TrimSpace(record.ResponseServiceTier)
 	responseModel := strings.TrimSpace(record.ResponseModel)
 	clientRequestMetadata := internallogging.GetClientRequestMetadata(ctx)
-	sessionID := strings.TrimSpace(record.SessionID)
-	parentSessionID := strings.TrimSpace(record.ParentSessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(clientRequestMetadata.SessionID)
-		parentSessionID = strings.TrimSpace(clientRequestMetadata.ParentSessionID)
-	} else if parentSessionID == "" && sessionID == strings.TrimSpace(clientRequestMetadata.SessionID) {
-		parentSessionID = strings.TrimSpace(clientRequestMetadata.ParentSessionID)
-	}
-	sessionID = coresession.NormalizeToCanonicalUUID(sessionID)
-	parentSessionID = coresession.NormalizeToCanonicalUUID(parentSessionID)
-	if sessionID == "" || sessionID == parentSessionID {
-		parentSessionID = ""
-	}
+	sessionID, parentSessionID := coreusage.SessionIDs(ctx, record)
 
 	usageDetail := coreusage.EnsureTokenBreakdownForProvider(record.Detail, record.Provider, record.ExecutorType)
 	tokens := tokenStats{
