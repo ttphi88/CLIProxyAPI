@@ -1,11 +1,12 @@
 package reqlogapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -16,9 +17,30 @@ import (
 // client comes from 127.0.0.1. A variable so tests can shorten it.
 var wrongKeyDelay = 250 * time.Millisecond
 
-// wrongKeyTurn is held during one wrong key's delay. Requests with the right
-// key never touch it.
-var wrongKeyTurn sync.Mutex
+// wrongKeyTurn is held during one wrong key's delay: a request holds it while
+// it has a value. Requests with the right key never touch it.
+var wrongKeyTurn = make(chan struct{}, 1)
+
+// waitWrongKey waits for the turn and then wrongKeyDelay, and reports false
+// as soon as the client leaves, giving the turn back. A client that left gets
+// no answer, so stopping early tells it nothing about the key; a long queue
+// never gets a faster answer either, since only wrong keys would get one.
+func waitWrongKey(ctx context.Context) bool {
+	select {
+	case wrongKeyTurn <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	defer func() { <-wrongKeyTurn }()
+	t := time.NewTimer(wrongKeyDelay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // ManagementKey is CPA's management key, read from the compose secret file.
 type ManagementKey struct{ secret []byte }
@@ -48,9 +70,11 @@ func requireKey(k ManagementKey, next http.Handler) http.Handler {
 			msg := "missing management key"
 			if sent {
 				msg = "wrong management key"
-				wrongKeyTurn.Lock()
-				time.Sleep(wrongKeyDelay)
-				wrongKeyTurn.Unlock()
+				// net/http notices that a client left only once the body
+				// has been read to its end.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil || !waitWrongKey(r.Context()) {
+					return
+				}
 			}
 			writeError(w, http.StatusUnauthorized, APIError{Error: msg,
 				Hint: `Send the CPA management key on every /v1/ request: -H "Authorization: Bearer $CPA_MANAGEMENT_KEY".`})
