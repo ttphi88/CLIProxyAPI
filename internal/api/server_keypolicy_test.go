@@ -101,6 +101,7 @@ var keyPolicyRoutes = map[string]routeDecision{
 	"GET /antigravity/callback":                     routeNoClientKey,
 	"GET /callback":                                 routeNoClientKey,
 	"GET /devin/callback":                           routeNoClientKey,
+	"GET /google-ultra/callback":                    routeNoClientKey,
 	// The tunnel checks the key list itself and uses no upstream account
 	// (an open risk in internal/keypolicy/README.md).
 	"GET /v1/tunnel":     routeNoClientKey,
