@@ -345,7 +345,12 @@ smoke_api() {
   chmod -R a-w "$API_FIX"
   API_PORT=$(free_port) || die "No free local port found for reqlog-api."
   API=http://127.0.0.1:$API_PORT
-  (TZ=$API_TZ REQLOG_API_LISTEN=127.0.0.1:$API_PORT REQLOG_API_BASE_URL=$API \
+  # The callers' keys file holds only the key's sha256.
+  API_KEY=smoke-reqlog-api-key
+  printf %s "$API_KEY" >"$dir/key.txt"
+  printf 'smoke %s\n' "$(sha256_file "$dir/key.txt")" >"$dir/keys"
+  rm "$dir/key.txt"
+  (TZ=$API_TZ REQLOG_API_LISTEN=127.0.0.1:$API_PORT REQLOG_API_BASE_URL=$API REQLOG_API_KEYS_FILE=$dir/keys \
     REQLOG_API_REQUEST_LOG=$API_FIX/reqlog/requests.sqlite REQLOG_API_USAGE_DB=$API_FIX/cpamp/usage.sqlite \
     exec "$bin/reqlog-api" >"$dir/api.log" 2>&1) &
   API_PID=$!
@@ -370,6 +375,9 @@ smoke_api() {
   expect "reqlog-api: turns 2-4 of the fixture's WebSocket thread pair with its WS rows, with total, next, items cut at 40 characters and gap kinds tool and user" \
     api_turns
   expect "reqlog-api: GET /v1/requests/{id}/request returns the stored body byte for byte; an unknown part gives 400, an unknown id 404" api_parts
+  expect "reqlog-api: /v1/ without a key or with an unknown key gets 401" api_key_required
+  expect "reqlog-api: GET /v1/threads lists the fixture's long thread with its key name, and its messages hold only user and assistant text" \
+    api_board
   expect "reqlog-api refuses to start while REQLOG_API_KEY_FILE is set" api_no_key_file
   local alive=0
   kill -0 "$API_PID" 2>/dev/null && alive=1
@@ -392,12 +400,12 @@ sha256_file() {
 
 # api_q <name> <format> <statement>: POST a query, save the answer to api-<name>.out, print the status.
 api_q() {
-  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' --data-binary "$3" "$API/v1/query?format=$2"
+  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" --data-binary "$3" "$API/v1/query?format=$2"
 }
 
 # api_get <name> <path>: GET, save the answer, print the status.
 api_get() {
-  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' "$API$2"
+  curl -sS -o "$API_DIR/api-$1.out" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" "$API$2"
 }
 
 api_docs() {
@@ -417,7 +425,7 @@ api_docs() {
 api_chart() {
   sed -n "/<<'SQL'\$/,/^SQL\$/p" "$API_DIR/docs.md" | sed '1d;$d' >"$API_DIR/chart.sql"
   test -s "$API_DIR/chart.sql" || { echo "no chart example in the docs"; return 1; }
-  test "$(curl -sS -o "$API_DIR/chart.csv" -w '%{http_code}' \
+  test "$(curl -sS -o "$API_DIR/chart.csv" -w '%{http_code}' -H "Authorization: Bearer $API_KEY" \
     --data-binary @"$API_DIR/chart.sql" "$API/v1/query?format=csv")" = 200 || return 1
   cat "$API_DIR/chart.csv"
   cmp "$API_FIX/expected/chart.csv" "$API_DIR/chart.csv"
@@ -483,6 +491,29 @@ api_parts() {
 
 # The databases don't exist, so a reqlog-api that ignored the variable would
 # also exit, with an error that doesn't name it, instead of serving.
+api_key_required() {
+  local none wrong
+  none=$(curl -sS -o "$API_DIR/api-nokey.out" -w '%{http_code}' "$API/v1/keys")
+  wrong=$(curl -sS -o "$API_DIR/api-wrongkey.out" -w '%{http_code}' -H "Authorization: Bearer wrong" "$API/v1/keys")
+  echo "no key: $none $(cat "$API_DIR/api-nokey.out"); unknown key: $wrong"
+  test "$none" = 401 && test "$wrong" = 401
+}
+
+api_board() {
+  local exp=$API_FIX/expected/expected.json long from to roles
+  long=$("$API_BIN/jget" "$exp" long_session | tr -d '"')
+  from=$(date -u -d '-15 days' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-15d +%Y-%m-%dT%H:%M:%SZ)
+  to=$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)
+  test "$(api_get threads "/v1/threads?from=$from&to=$to&limit=100")" = 200 || { cat "$API_DIR/api-threads.out"; return 1; }
+  grep -q "\"session_id\":\"$long\",\"key_hash\":\"[0-9a-f]*\",\"key_name\":\"team-a\"" "$API_DIR/api-threads.out" ||
+    { echo "the long thread $long with key name team-a is not listed"; return 1; }
+  test "$(api_get messages "/v1/threads/$long/messages?limit=200")" = 200 || { cat "$API_DIR/api-messages.out"; return 1; }
+  roles=$(grep -o '"role":"[a-z]*"' "$API_DIR/api-messages.out" | sort | uniq -c)
+  echo "messages of $long by role: $roles"
+  grep -q '"role":"user"' "$API_DIR/api-messages.out" && grep -q '"role":"assistant"' "$API_DIR/api-messages.out" &&
+    ! grep -o '"role":"[a-z]*"' "$API_DIR/api-messages.out" | grep -qv -e user -e assistant
+}
+
 api_no_key_file() {
   local out
   if out=$(REQLOG_API_KEY_FILE=/dev/null REQLOG_API_LISTEN=127.0.0.1:0 REQLOG_API_REQUEST_LOG=$API_DIR/missing.sqlite \

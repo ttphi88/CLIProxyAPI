@@ -23,23 +23,24 @@ import (
 
 // Config is read once at startup from the environment.
 //
-// The API has no authentication. Whoever reaches the listener reads every
-// stored request, so publish it only on 127.0.0.1 and in front of access
-// control, such as a Tailscale Service whose grant names the allowed users.
+// Every /v1/ request needs a caller's key from KeysPath. Publish the API only
+// on 127.0.0.1 and in front of access control too, such as a Tailscale
+// Service whose grant names the allowed users and hosts.
 type Config struct {
 	Listen         string // REQLOG_API_LISTEN, default "127.0.0.1:8319"; a container sets ":8319"
 	BaseURL        string // REQLOG_API_BASE_URL: the URL agents use, shown in the docs
 	RequestLogPath string // REQLOG_API_REQUEST_LOG
 	UsagePath      string // REQLOG_API_USAGE_DB: CPAMP's usage.sqlite, for key names
 	DocsPath       string // REQLOG_API_DOCS: a docs template for doc evals; empty for the embedded page
+	KeysPath       string // REQLOG_API_KEYS_FILE: the callers' key hashes, see CallerKeys
 }
 
 // ConfigFromEnv reads Config and fails with the variable's name when one is
-// missing. It also fails while REQLOG_API_KEY_FILE is set, so a deployment
-// that relied on the old management key check doesn't lose it unnoticed.
+// missing. It also fails while REQLOG_API_KEY_FILE is set: that variable held
+// CPA's management key, which the API no longer accepts.
 func ConfigFromEnv() (Config, error) {
 	if os.Getenv("REQLOG_API_KEY_FILE") != "" {
-		return Config{}, errors.New("REQLOG_API_KEY_FILE is set, but reqlog-api no longer checks a key: limit who reaches its port, such as with a Tailscale grant, then remove the variable")
+		return Config{}, errors.New("REQLOG_API_KEY_FILE is set, but reqlog-api no longer reads it: list each caller's key hash in REQLOG_API_KEYS_FILE, then remove the variable")
 	}
 	cfg := Config{
 		Listen:         envOr("REQLOG_API_LISTEN", "127.0.0.1:8319"),
@@ -47,8 +48,9 @@ func ConfigFromEnv() (Config, error) {
 		RequestLogPath: strings.TrimSpace(os.Getenv("REQLOG_API_REQUEST_LOG")),
 		UsagePath:      strings.TrimSpace(os.Getenv("REQLOG_API_USAGE_DB")),
 		DocsPath:       strings.TrimSpace(os.Getenv("REQLOG_API_DOCS")),
+		KeysPath:       strings.TrimSpace(os.Getenv("REQLOG_API_KEYS_FILE")),
 	}
-	for name, v := range map[string]string{"REQLOG_API_REQUEST_LOG": cfg.RequestLogPath, "REQLOG_API_USAGE_DB": cfg.UsagePath} {
+	for name, v := range map[string]string{"REQLOG_API_REQUEST_LOG": cfg.RequestLogPath, "REQLOG_API_USAGE_DB": cfg.UsagePath, "REQLOG_API_KEYS_FILE": cfg.KeysPath} {
 		if v == "" {
 			return Config{}, fmt.Errorf("%s is not set", name)
 		}
@@ -75,11 +77,17 @@ type Server struct {
 	names        *keyNames       // CPAMP's key names, for the keys view
 	query        *sql.DB         // agent SQL, through openQueryDB
 	docs         []byte          // rendered once at startup
+	keys         CallerKeys
 	queryTimeout time.Duration
 }
 
-// New opens both databases read-only and renders the docs.
+// New reads the callers' keys, opens both databases read-only and renders the
+// docs.
 func New(cfg Config) (*Server, error) {
+	keys, err := LoadCallerKeys(cfg.KeysPath)
+	if err != nil {
+		return nil, err
+	}
 	tmpl := embeddedDocs
 	if cfg.DocsPath != "" {
 		data, err := os.ReadFile(cfg.DocsPath)
@@ -107,7 +115,7 @@ func New(cfg Config) (*Server, error) {
 		_ = store.Close()
 		return nil, err
 	}
-	return &Server{store: store, names: names, query: query, docs: docs, queryTimeout: queryTimeout}, nil
+	return &Server{store: store, names: names, query: query, docs: docs, keys: keys, queryTimeout: queryTimeout}, nil
 }
 
 // zoneName is the server's time zone for the docs: TZ, or the zone's
@@ -134,6 +142,9 @@ var routes = []struct {
 	{http.MethodPost, "/v1/query", []string{"format"}, (*Server).handleQuery},
 	{http.MethodGet, "/v1/threads/:session_id/turns", []string{"from", "limit", "item_chars"}, (*Server).handleTurns},
 	{http.MethodGet, "/v1/requests/:id/:part", nil, (*Server).handleRequestPart},
+	{http.MethodGet, "/v1/threads", []string{"from", "to", "key", "limit", "offset"}, (*Server).handleThreads},
+	{http.MethodGet, "/v1/keys", []string{"since"}, (*Server).handleKeys},
+	{http.MethodGet, "/v1/threads/:session_id/messages", []string{"from", "limit"}, (*Server).handleMessages},
 }
 
 // Handler routes:
@@ -142,6 +153,11 @@ var routes = []struct {
 //	POST /v1/query                           runQuery
 //	GET  /v1/threads/{session_id}/turns      turns
 //	GET  /v1/requests/{id}/{part}            a decoded part, whole
+//	GET  /v1/threads                         threads with previews (Board)
+//	GET  /v1/keys                            keys with names and last use (Board)
+//	GET  /v1/threads/{session_id}/messages   prompts and replies only (Board)
+//
+// Every /v1/ route needs a caller's key; GET / doesn't.
 func (s *Server) Handler() http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	api := gin.New()
@@ -156,7 +172,7 @@ func (s *Server) Handler() http.Handler {
 		abort(c, http.StatusNotFound, APIError{Error: "no such endpoint: " + c.Request.Method + " " + c.Request.URL.Path, Hint: "The endpoints are listed at GET /."})
 	})
 	mux := http.NewServeMux()
-	mux.Handle("/v1/", api)
+	mux.Handle("/v1/", requireKey(s.keys, api))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 			writeError(w, http.StatusNotFound, APIError{Error: "no such endpoint: " + r.Method + " " + r.URL.Path, Hint: "The endpoints are listed at GET /."})
