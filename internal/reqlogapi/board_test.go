@@ -3,6 +3,7 @@ package reqlogapi
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -336,5 +337,45 @@ func TestContextMarkers(t *testing.T) {
 	}
 	if workdirOf("no directory here") != nil {
 		t.Error("workdirOf found a directory in plain text")
+	}
+}
+
+// TestThreadsSkipCodexSubagents: a Codex thread with a parent (an approval
+// review) is left out of the list; a Claude subagent thread stays.
+func TestThreadsSkipCodexSubagents(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, stmt := range []string{
+		`CREATE TABLE calls (ts TEXT, session_id TEXT, parent_session_id TEXT, key_hash TEXT, model TEXT, provider TEXT, total_tokens INTEGER)`,
+		`CREATE INDEX calls_ts ON calls(ts)`, `CREATE INDEX calls_session ON calls(session_id, ts)`, `CREATE INDEX calls_key ON calls(key_hash, ts)`,
+		`INSERT INTO calls VALUES ('2026-12-14T01', 'main', NULL, 'k', 'm', 'codex', 1), ('2026-12-14T02', 'main', NULL, 'k', 'm', 'codex', 1),
+		  ('2026-12-14T03', 'review', 'main', 'k', 'm', 'codex', 1), ('2026-12-14T04', 'review', 'main', 'k', 'm', 'codex', 1),
+		  ('2026-12-14T05', 'sub', 'other', 'k', 'm', 'claude', 1), ('2026-12-14T06', 'sub', 'other', 'k', 'm', 'claude', 1)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, _ := threadsSQL(0)
+	rows, err := db.Query(list, "2026-12-14", "2026-12-15", "2026-12-14", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var session, key, first, last, models string
+		var calls, tokens int
+		if err := rows.Scan(&session, &key, &first, &last, &calls, &models, &tokens); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, session)
+	}
+	if strings.Join(got, ",") != "sub,main" {
+		t.Errorf("threads = %v, want sub,main", got)
 	}
 }
