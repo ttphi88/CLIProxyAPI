@@ -132,7 +132,7 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		}
 	}
 	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range msg.Addon {
+		for key, values := range WithoutAccountLimitHeaders(c.Writer.Header(), msg.Addon) { // fork: key spend
 			if len(values) == 0 || IsCPAReservedResponseHeader(key) {
 				continue
 			}
@@ -201,7 +201,7 @@ func (h *BaseAPIHandler) writeDirectErrorResponse(c *gin.Context, status int, ms
 		}
 	}
 	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range FilterUpstreamHeaders(msg.Addon) {
+		for key, values := range FilterUpstreamHeaders(WithoutAccountLimitHeaders(c.Writer.Header(), msg.Addon)) { // fork: key spend
 			if len(values) == 0 || IsCPAReservedResponseHeader(key) || hasHeaderIgnoreCase(msg.Headers, key) {
 				continue
 			}

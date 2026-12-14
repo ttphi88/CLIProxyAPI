@@ -65,6 +65,14 @@ func (e *Enforcer) WithMeter(meter *keyspend.Meter) *Enforcer {
 	return e
 }
 
+// Meter is the enforcer's spend meter, nil when it could not be opened.
+func (e *Enforcer) Meter() *keyspend.Meter {
+	if e == nil {
+		return nil
+	}
+	return e.meter
+}
+
 // AdmitSpend runs after routing with the billing models of the call. It
 // refuses a key with a weekly limit that has reached it, or that calls a model
 // without a price, in the entry protocol's shape.
@@ -82,15 +90,23 @@ func (e *Enforcer) AdmitSpend(apiKey, entryProtocol string, billingModels []stri
 		return nil
 	}
 	status, body, headers := keyspend.RefusalResponse(keyspend.ClientFor(entryProtocol), decision.Refusal)
+	// The Responses WebSocket builds its error event's headers from Addon.
+	addon := headers.Clone()
+	addon.Del("Content-Type")
 	return &interfaces.ErrorMessage{
 		StatusCode:     status,
 		Error:          &refusalError{status: status, body: body},
 		DirectResponse: true,
 		Body:           body,
 		Headers:        headers,
-		// The Responses WebSocket builds its error event's headers from Addon.
-		Addon: headers,
+		Addon:          addon,
 	}
+}
+
+// HasWeeklyLimit reports whether the key's policy sets a weekly limit.
+func (e *Enforcer) HasWeeklyLimit(apiKey string) bool {
+	policy, ok, refusal := e.policyFor(apiKey)
+	return refusal == nil && ok && policy.WeeklyLimit != nil
 }
 
 // SpendStandings returns the key's position in each limited window, nil for a

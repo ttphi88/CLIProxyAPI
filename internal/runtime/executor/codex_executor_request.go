@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend" // fork: key spend
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -1007,6 +1008,8 @@ func publishCodexImageToolUsageWithOutputItems(ctx context.Context, reporter *he
 	reporter.EnsurePublished(ctx)
 	reporter.PublishAdditionalModel(ctx, codexImageGenerationToolModel(body), detail)
 }
+
+func init() { keyspend.CodexImageToolModel = codexImageGenerationToolModel } // fork: key spend: admission prices the image tool's model
 
 func codexImageGenerationToolModel(body []byte) string {
 	tools := ojson.GetBytesNoCopy(body, "tools")

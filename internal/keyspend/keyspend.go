@@ -301,6 +301,11 @@ func (t Tokens) at(r Rates) Micros {
 	return Micros(math.Round(sum))
 }
 
+// CodexImageToolModel names the model a Codex request's image tool bills, the
+// selector the executor's usage record uses; internal/runtime/executor
+// installs it. Empty means no image tool to check.
+var CodexImageToolModel = func(body []byte) string { return "" }
+
 // File is the meter's SQLite file, next to the policy file.
 const File = "key-usage.sqlite"
 
