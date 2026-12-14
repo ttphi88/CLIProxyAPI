@@ -18,9 +18,11 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
 
-// SchemaVersion is the version of the stored document. Adding or renaming a
-// field of Policy, Entry or Document requires a bump (see TestSchemaFieldsPinned).
-const SchemaVersion = 1
+// SchemaVersion is the newest version of the stored document this CPA reads.
+// Adding or renaming a field of Policy, Entry or Document requires a bump (see
+// TestSchemaFieldsPinned). Schema 2 adds weekly_limit; a document without one
+// is still written as schema 1 (storedSchema), so a CPA rolled back can read it.
+const SchemaVersion = 2
 
 // DefaultPolicyID names the policy that applies to keys without their own entry.
 const DefaultPolicyID = "default"
@@ -118,6 +120,7 @@ type Policy struct {
 	Models       ModelRule    `json:"models"`
 	Reserves     []Reserve    `json:"reserves,omitempty"`
 	UnknownQuota UnknownQuota `json:"unknown_quota,omitempty"`
+	WeeklyLimit  *WeeklyLimit `json:"weekly_limit,omitempty"` // schema 2
 }
 
 // Entry is a stored policy with its revision.
@@ -189,7 +192,7 @@ func (p Policy) Validate() error {
 	default:
 		return fmt.Errorf(`unknown_quota must be "allow" or "deny", got %q`, p.UnknownQuota)
 	}
-	return nil
+	return p.WeeklyLimit.validate()
 }
 
 // AllowsModel reports whether the policy allows the model name the client sent.

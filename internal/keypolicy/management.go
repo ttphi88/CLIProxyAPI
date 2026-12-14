@@ -14,6 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -81,6 +82,9 @@ type ManagementAPI struct {
 	Accounts func() []*coreauth.Auth
 	ModelIDs func() []string
 	Readings *Readings // saved quota readings for the accounts view; may be nil
+	// Meter holds the weekly spend windows and the price book; nil answers
+	// the spend routes with 503.
+	Meter *keyspend.Meter
 }
 
 var (
@@ -99,6 +103,10 @@ func (a *ManagementAPI) RegisterRoutes(group gin.IRoutes) {
 	group.POST("/key-policies/keys", a.createKey)
 	group.POST("/key-policies/keys/:hash/rotate", a.rotateKey)
 	group.DELETE("/key-policies/keys/:hash", a.deleteKey)
+	group.GET("/key-policies/prices", a.getPrices)
+	group.PUT("/key-policies/prices", a.putPrices)
+	group.GET("/key-policies/usage", a.usage)
+	group.POST("/key-policies/:id/usage/reset", a.resetUsage)
 }
 
 func (a *ManagementAPI) getDocument(c *gin.Context) {
@@ -109,6 +117,7 @@ func (a *ManagementAPI) getDocument(c *gin.Context) {
 		c.JSON(http.StatusOK, view)
 		return
 	}
+	view.Schema = storedSchema(doc)
 	active := activeHashes(a.Keys.APIKeys())
 	view.Default = doc.Default
 	for hash, entry := range doc.Keys {
@@ -341,6 +350,10 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 	resp := KeyChangeResponse{APIKeys: keys, KeyHash: newHash, Entry: entry}
 	if oldEntry != nil && oldHash != newHash {
 		resp.Warning = a.removeOrphan(oldHash)
+	}
+	if errMove := a.Meter.Move(string(oldHash), string(newHash)); errMove != nil {
+		log.WithField("old_key_hash", oldHash).WithField("key_hash", newHash).WithError(errMove).Error("key policy: key rotated but its spend window was not saved")
+		resp.Warning = strings.TrimSpace(resp.Warning + " the key was rotated, but saving its spend window failed: " + errMove.Error())
 	}
 	log.WithField("old_key_hash", oldHash).WithField("key_hash", newHash).Info("key policy: key rotated")
 	c.JSON(http.StatusOK, resp)

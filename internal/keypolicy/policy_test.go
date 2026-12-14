@@ -96,15 +96,16 @@ func TestPolicyAllowsModel(t *testing.T) {
 // refuse or misread the file. Document's last_revision joined schema 1
 // without a bump because no policy file existed before it (review r1, F7).
 func TestSchemaFieldsPinned(t *testing.T) {
-	if SchemaVersion != 1 {
+	if SchemaVersion != 2 {
 		t.Fatalf("SchemaVersion changed to %d: update the pinned field lists below for the new schema", SchemaVersion)
 	}
 	for typ, want := range map[reflect.Type][]string{
-		reflect.TypeOf(Document{}):  {"default", "keys", "last_revision", "schema"},
-		reflect.TypeOf(Entry{}):     {"Policy", "revision", "updated_at"},
-		reflect.TypeOf(Policy{}):    {"models", "note", "reserves", "unknown_quota"},
-		reflect.TypeOf(ModelRule{}): {"allow", "mode"},
-		reflect.TypeOf(Reserve{}):   {"min_left_percent", "window"},
+		reflect.TypeOf(Document{}):    {"default", "keys", "last_revision", "schema"},
+		reflect.TypeOf(Entry{}):       {"Policy", "revision", "updated_at"},
+		reflect.TypeOf(Policy{}):      {"models", "note", "reserves", "unknown_quota", "weekly_limit"},
+		reflect.TypeOf(WeeklyLimit{}): {"usd"},
+		reflect.TypeOf(ModelRule{}):   {"allow", "mode"},
+		reflect.TypeOf(Reserve{}):     {"min_left_percent", "window"},
 	} {
 		var got []string
 		for i := 0; i < typ.NumField(); i++ {

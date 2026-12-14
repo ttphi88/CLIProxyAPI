@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 )
 
 // fakeKeys is an in-memory KeyList that can fail its next save.
@@ -54,13 +56,18 @@ type mgmtHarness struct {
 	engine *gin.Engine
 	store  *Store
 	keys   *fakeKeys
+	meter  *keyspend.Meter
 }
 
 func newMgmtHarness(t *testing.T, content string, keys ...string) *mgmtHarness {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	h := &mgmtHarness{t: t, engine: gin.New(), store: OpenStore(writePolicyFile(t, content)), keys: &fakeKeys{keys: keys}}
-	api := &ManagementAPI{Store: h.store, Keys: h.keys, ModelIDs: func() []string { return []string{"gpt-6-luna"} }}
+	meter, err := keyspend.Open(filepath.Join(t.TempDir(), keyspend.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &mgmtHarness{t: t, engine: gin.New(), store: OpenStore(writePolicyFile(t, content)), keys: &fakeKeys{keys: keys}, meter: meter}
+	api := &ManagementAPI{Store: h.store, Keys: h.keys, ModelIDs: func() []string { return []string{"gpt-6-luna"} }, Meter: meter}
 	api.RegisterRoutes(h.engine.Group("/v0/management"))
 	return h
 }

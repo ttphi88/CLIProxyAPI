@@ -33,7 +33,7 @@ func TestStoreBrokenFailsClosed(t *testing.T) {
 	for name, content := range map[string]string{
 		"missing file":   "",
 		"corrupt json":   `{"schema":1,"keys":`,
-		"newer schema":   `{"schema":2,"keys":{}}`,
+		"newer schema":   `{"schema":3,"keys":{}}`,
 		"unknown field":  `{"schema":1,"keys":{},"extra":true}`,
 		"invalid policy": `{"schema":1,"keys":{"` + string(HashKey("k")) + `":{"models":{"mode":"allowlist"},"revision":1,"updated_at":"2026-12-03T10:00:00Z"}}}`,
 		"bad hash":       `{"schema":1,"keys":{"ABC":{"models":{"mode":"all"},"revision":1,"updated_at":"2026-12-03T10:00:00Z"}}}`,
@@ -231,9 +231,9 @@ func TestReplaceNeverMovesTheCounterBack(t *testing.T) {
 	}{
 		{"counter below an entry of the new document", "", "",
 			`{"schema":1,"last_revision":2,"keys":{"` + string(HashKey("a")) + `":` + entryAt("4") + `}}`, 5},
-		{"counter of the broken file", `{"schema":2,"last_revision":9,"keys":{}}`, "",
+		{"counter of the broken file", `{"schema":3,"last_revision":9,"keys":{}}`, "",
 			`{"schema":1,"keys":{"` + string(HashKey("a")) + `":` + entryAt("1") + `}}`, 10},
-		{"entry of the broken file", `{"schema":2,"keys":{"` + string(HashKey("b")) + `":` + entryAt("11") + `}}`, "",
+		{"entry of the broken file", `{"schema":3,"keys":{"` + string(HashKey("b")) + `":` + entryAt("11") + `}}`, "",
 			`{"schema":1,"keys":{}}`, 12},
 		{"counter of the .prev copy", "", `{"schema":1,"last_revision":13,"keys":{}}`,
 			`{"schema":1,"keys":{}}`, 14},
