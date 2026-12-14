@@ -25,7 +25,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
-	sqlite3 "github.com/mattn/go-sqlite3" // SQLite driver; needs CGO
+	_ "github.com/mattn/go-sqlite3" // SQLite driver; needs CGO
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
@@ -263,8 +263,8 @@ func DecodePriceBook(data []byte) (PriceBookDoc, error) {
 	if doc.Version == "" || len(doc.Version) > maxVersionLength || strings.TrimSpace(doc.Version) != doc.Version {
 		return PriceBookDoc{}, fmt.Errorf("version must be 1..%d characters without surrounding spaces", maxVersionLength)
 	}
-	if doc.Models == nil {
-		return PriceBookDoc{}, errors.New("models is required")
+	if len(doc.Models) == 0 {
+		return PriceBookDoc{}, errors.New("models must price at least one model")
 	}
 	for name, price := range doc.Models {
 		if name == "" || strings.TrimSpace(name) != name {
@@ -418,25 +418,54 @@ type windowKey struct {
 	kind Kind
 }
 
-// forward sends the spend of a rotated key's hash to its new hash until Until,
-// so a call that started before the rotation is charged to the new key.
-type forward struct {
-	To    string
-	Until time.Time
+// Ownership. Windows and receipts are keyed by the hash that owns them. A key
+// hash owns its own windows, except during a life: from the rotation that
+// took the hash away (Retired) until the hash is issued again as a key
+// (Until; zero while it isn't), its records and admissions use Owner's
+// windows, the hash of the key the spend went to. A record requested during
+// the life, however late it arrives, stays with that life's owner; one
+// requested before Floors[kind] belongs to a week that had ended or been
+// reset when the windows were joined, and is not charged. Every member of a
+// rotation chain points at the chain's current key, so there are no hops. A
+// life ends a week after its last day; the hash then owns itself again.
+type life struct {
+	Owner   string             `json:"owner"`
+	Retired time.Time          `json:"retired"`
+	Until   time.Time          `json:"until"`
+	Joined  time.Time          `json:"joined"` // when its spend last joined Owner's windows
+	Floors  map[Kind]time.Time `json:"floors"`
 }
 
-// maxForwardHops bounds the chain of rotations a record follows.
-const maxForwardHops = 8
+// over reports whether a record that resolves through the life could still
+// matter at now: a week after the life's last day it can't.
+func (l life) over(now time.Time) bool {
+	last := l.Until
+	if last.IsZero() {
+		last = l.Retired
+	}
+	return !now.Before(last.Add(longestWindow()))
+}
 
-// Meter is the sole writer of windows, receipts, forwards and the cached price book.
+func longestWindow() time.Duration {
+	longest := time.Duration(0)
+	for _, l := range lengths {
+		longest = max(longest, l)
+	}
+	return longest
+}
+
+// ErrUnavailable reports a meter that could not be opened.
+var ErrUnavailable = errors.New("key spend meter is unavailable")
+
+// Meter is the sole writer of windows, receipts, lives and the cached price book.
 type Meter struct {
 	db       *sql.DB
 	now      func() time.Time
-	mu       sync.Mutex // guards windows, receipts and forwards
+	mu       sync.Mutex // guards windows, receipts and lives
 	windows  map[windowKey]Window
 	receipts map[windowKey]Receipt
-	forwards map[string]forward // by the rotated key's hash
-	saveMu   sync.Mutex         // serializes every write to db: Save, Reset, SetPrices
+	lives    map[string][]life // by key hash, oldest first
+	saveMu   sync.Mutex        // serializes every write to db: Save, Reset, SetPrices
 	prices   atomic.Pointer[PriceBook]
 }
 
@@ -455,10 +484,9 @@ CREATE TABLE IF NOT EXISTS windows (
   unpriced     TEXT NOT NULL DEFAULT '[]', -- JSON array of model names
   PRIMARY KEY (key_hash, kind)
 );
-CREATE TABLE IF NOT EXISTS forwards (
-  from_hash TEXT PRIMARY KEY,
-  to_hash   TEXT NOT NULL,
-  until     INTEGER NOT NULL -- Unix nanoseconds
+CREATE TABLE IF NOT EXISTS lives (
+  key_hash TEXT PRIMARY KEY,
+  lives    TEXT NOT NULL -- JSON array, oldest first
 );
 CREATE TABLE IF NOT EXISTS receipts (
   key_hash  TEXT NOT NULL,
@@ -485,17 +513,8 @@ func unreadable(err error) error {
 	return fmt.Errorf("%w: %w", errUnreadable, err)
 }
 
-// sqliteCorrupt reports SQLite's answer for a damaged file or one that isn't a database.
-func sqliteCorrupt(err error) error {
-	var se sqlite3.Error
-	if errors.As(err, &se) && (se.Code == sqlite3.ErrCorrupt || se.Code == sqlite3.ErrNotADB) {
-		return unreadable(err)
-	}
-	return err
-}
-
 // Open opens or creates the meter's file (mode 0600) and loads its windows,
-// receipts, forwards and price book. A file whose contents are unreadable is
+// receipts, lives and price book. A file whose contents are unreadable is
 // renamed to <file>.bad-<time> and replaced by a new one, so limits count
 // from zero. Any other error (a permission, a lock) is returned with the file
 // left as it is; keys with a weekly limit then get 503. A stored book this
@@ -534,7 +553,7 @@ func open(path string) (*Meter, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	m := &Meter{db: db, now: time.Now, windows: map[windowKey]Window{}, receipts: map[windowKey]Receipt{}, forwards: map[string]forward{}}
+	m := &Meter{db: db, now: time.Now, windows: map[windowKey]Window{}, receipts: map[windowKey]Receipt{}, lives: map[string][]life{}}
 	if err = m.load(); err != nil {
 		if errClose := db.Close(); errClose != nil {
 			log.WithError(errClose).Warn("key spend: close the window file")
@@ -595,18 +614,22 @@ func (m *Meter) load() error {
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return sqliteCorrupt(err)
 	}
-	rows, err = m.db.Query(`SELECT from_hash, to_hash, until FROM forwards`)
+	rows, err = m.db.Query(`SELECT key_hash, lives FROM lives`)
 	if err != nil {
 		return sqliteCorrupt(err)
 	}
 	for rows.Next() {
-		var from, to string
-		var until int64
-		if err = rows.Scan(&from, &to, &until); err != nil {
+		var hash, data string
+		var lives []life
+		if err = rows.Scan(&hash, &data); err != nil {
 			_ = rows.Close()
 			return unreadable(err)
 		}
-		m.forwards[from] = forward{To: to, Until: time.Unix(0, until).UTC()}
+		if err = json.Unmarshal([]byte(data), &lives); err != nil {
+			_ = rows.Close()
+			return unreadable(fmt.Errorf("lives: %w", err))
+		}
+		m.lives[hash] = lives
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return sqliteCorrupt(err)
@@ -672,10 +695,10 @@ func (m *Meter) Admit(hash string, limits []Limit, models []string, now time.Tim
 			return Decision{Standings: standings, Refusal: &Refusal{Reason: Exhausted, Standing: s}}
 		}
 	}
-	book := m.Prices()
-	if book == nil {
+	if !m.CanCount() {
 		return Decision{Standings: standings, Refusal: &Refusal{Reason: Unavailable}}
 	}
+	book := m.Prices()
 	for _, model := range models {
 		if !book.Priced(model) {
 			return Decision{Standings: standings, Refusal: &Refusal{Reason: Unpriced, Model: model}}
@@ -687,11 +710,14 @@ func (m *Meter) Admit(hash string, limits []Limit, models []string, now time.Tim
 // HandleUsage is the accounting sink Manager.Publish calls inline, so a
 // finished call counts before the next admission. It prices the record's
 // model; a model without a price costs the book's highest rates and is listed
-// in the window. The record's key follows a rotation to the key's current
-// hash. A record is dropped when its RequestedAt precedes the key's last
-// reset, or the end of an expired window (it belongs to that week); a record
-// requested in the current week before the first charge opened the window
-// counts. A call that costs nothing (a failure without tokens) opens no window.
+// in the window. The record is charged to the windows its key hash used when
+// the record was requested (ownerLocked). A record is dropped when its
+// RequestedAt precedes the owner's last reset, the end of an expired window
+// (it belongs to that week) or the record's life floor; a record requested
+// in the current week before the first charge opened the window counts. A
+// record that reaches the owner through a life is held to the owner's
+// fences set after the life joined it, and to the life's floors for before.
+// A call that costs nothing (a failure without tokens) opens no window.
 func (m *Meter) HandleUsage(_ context.Context, record coreusage.Record) {
 	if m == nil || record.APIKey == "" {
 		return
@@ -703,16 +729,24 @@ func (m *Meter) HandleUsage(_ context.Context, record coreusage.Record) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	hash := m.ownerLocked(HashKey(record.APIKey), now)
+	hash, l := m.ownerLocked(HashKey(record.APIKey), record.RequestedAt, now)
 	requestedBefore := func(t time.Time) bool {
 		return !record.RequestedAt.IsZero() && !t.IsZero() && record.RequestedAt.Before(t)
 	}
+	// An owner's fence from before the record's life joined it (a reset, or
+	// a window that ended) was the owner's own; the life's floors stand for
+	// the life's side of that time.
+	applies := func(fence time.Time) bool { return l == nil || fence.After(l.Joined) }
 	drop := func(why string) {
 		log.WithField("key_hash", hash).WithField("request_id", record.RequestID).Info("key spend: dropped a call requested before " + why)
 	}
 	for kind := range lengths {
 		k := windowKey{hash, kind}
-		if r, ok := m.receipts[k]; ok && requestedBefore(r.At) {
+		if l != nil && requestedBefore(l.Floors[kind]) {
+			drop("its rotated key's window ended or was reset")
+			continue
+		}
+		if r, ok := m.receipts[k]; ok && applies(r.At) && requestedBefore(r.At) {
 			drop("the key's last reset")
 			continue
 		}
@@ -723,12 +757,12 @@ func (m *Meter) HandleUsage(_ context.Context, record coreusage.Record) {
 			if stored.ID != "" {
 				floor = stored.ResetsAt(kind)
 			}
-			if requestedBefore(floor) {
+			if applies(floor) && requestedBefore(floor) {
 				drop("its window expired")
 				continue
 			}
 			w = Window{ID: WindowID(uuid.NewString()), StartedAt: now, Floor: floor}
-		} else if requestedBefore(w.Floor) {
+		} else if applies(w.Floor) && requestedBefore(w.Floor) {
 			drop("the previous window expired")
 			continue
 		}
@@ -738,16 +772,21 @@ func (m *Meter) HandleUsage(_ context.Context, record coreusage.Record) {
 	}
 }
 
-// ownerLocked follows the hash's rotations that are still forwarding at now.
-func (m *Meter) ownerLocked(hash string, now time.Time) string {
-	for range maxForwardHops {
-		f, ok := m.forwards[hash]
-		if !ok || !now.Before(f.Until) {
-			break
+// ownerLocked is the one answer to "whose windows does this key hash use":
+// admission, standings and resets ask it at now, a usage record at the time
+// it was requested (zero: now). It returns the owning hash and the life the
+// answer came through, nil when the hash uses its own windows.
+func (m *Meter) ownerLocked(hash string, at, now time.Time) (string, *life) {
+	lives := m.lives[hash]
+	for i := range lives {
+		if lives[i].over(now) {
+			continue
 		}
-		hash = f.To
+		if lives[i].Until.IsZero() || (!at.IsZero() && at.Before(lives[i].Until)) {
+			return lives[i].Owner, &lives[i]
+		}
 	}
-	return hash
+	return hash, nil
 }
 
 // withUnpriced returns names with model added once, as a new slice so a
@@ -795,18 +834,21 @@ func serviceTier(r coreusage.Record) string {
 	return ""
 }
 
-// Standings returns the key's position in each limited window at now.
+// Standings returns the key's position at now in each limited window of the
+// windows its hash uses.
 func (m *Meter) Standings(hash string, limits []Limit, now time.Time) []Standing {
 	out := make([]Standing, 0, len(limits))
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	owner, _ := m.ownerLocked(hash, now, now)
 	for _, l := range limits {
-		out = append(out, Standing{Limit: l, Window: m.windows[windowKey{hash, l.Kind}].At(l.Kind, now), Now: now})
+		out = append(out, Standing{Limit: l, Window: m.windows[windowKey{owner, l.Kind}].At(l.Kind, now), Now: now})
 	}
 	return out
 }
 
-// Windows returns every key's open windows at now, by key hash.
+// Windows returns the open windows at now by owning hash: a hash rotated
+// away has none of its own.
 func (m *Meter) Windows(now time.Time) map[string]map[Kind]Window {
 	out := map[string]map[Kind]Window{}
 	m.mu.Lock()
@@ -832,7 +874,7 @@ var ErrWindowChanged = errors.New("the key's window changed since it was read")
 // failed write leaves memory and the file as they were.
 func (m *Meter) Reset(hash string, kind Kind, expected WindowID) error {
 	if m == nil {
-		return errors.New("key spend meter is unavailable")
+		return ErrUnavailable
 	}
 	if !kind.Valid() || expected == "" {
 		return ErrWindowChanged
@@ -841,6 +883,7 @@ func (m *Meter) Reset(hash string, kind Kind, expected WindowID) error {
 	defer m.saveMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	hash, _ = m.ownerLocked(hash, m.now(), m.now())
 	k := windowKey{hash, kind}
 	current := m.windows[k].At(kind, m.now()) // an expired window is no longer the key's current one
 	if current.ID != expected {
@@ -869,69 +912,161 @@ func (m *Meter) Reset(hash string, kind Kind, expected WindowID) error {
 	return nil
 }
 
-// Move gives the key hash to its windows and reset receipts, as a key
-// rotation does, merging them into any window the new hash already has, and
-// forwards the old hash's later records to the new one for a window length,
-// so a call that started before the rotation is charged to the new key. It
-// saves before it returns.
+// Move rotates a key: from's spend goes to to, and to becomes the hash every
+// member of from's chain points at. from starts a life owned by to, so its
+// records requested before it was rotated away, however late they arrive,
+// are charged to to; to, if it was itself rotated away earlier, is a key
+// again. joinWindows gives to one window per kind. Each side's fence stays
+// with that side's records: from's on its life, to's on the window. It saves
+// before it returns; a failed save leaves the change in memory for the next.
 func (m *Meter) Move(from, to string) error {
-	if m == nil || from == to {
+	if m == nil {
+		return ErrUnavailable
+	}
+	if from == to {
 		return nil
 	}
 	m.mu.Lock()
 	now := m.now()
+	m.issueLocked(from, now) // from is the key being rotated: it uses its own windows
+	group, _ := m.ownerLocked(to, now, now)
+	m.issueLocked(to, now)
+	movedFences, keptFences := map[Kind]time.Time{}, map[Kind]time.Time{}
 	for kind := range lengths {
-		old, next := windowKey{from, kind}, windowKey{to, kind}
-		if w, ok := m.windows[old]; ok {
-			m.windows[next] = mergeWindows(kind, now, w, m.windows[next])
-			delete(m.windows, old)
+		moved := m.takeLocked(windowKey{from, kind}, now)
+		var kept joinSide
+		if group != from {
+			kept = m.takeLocked(windowKey{group, kind}, now)
 		}
-		if r, ok := m.receipts[old]; ok {
-			if current, has := m.receipts[next]; !has || r.At.After(current.At) {
-				m.receipts[next] = r
+		movedFences[kind], keptFences[kind] = moved.fence, kept.fence
+		if w := joinWindows(kind, now, moved.window, kept.window); w.ID != "" {
+			m.windows[windowKey{to, kind}] = w
+		}
+		if kept.receipt.WindowID != "" {
+			m.receipts[windowKey{to, kind}] = kept.receipt
+		}
+	}
+	for _, lives := range m.lives {
+		for i := range lives {
+			switch {
+			case lives[i].Owner == from:
+				lives[i].Floors = withFences(lives[i].Floors, movedFences, lives[i].Joined)
+			case lives[i].Owner == group && group != to:
+				lives[i].Floors = withFences(lives[i].Floors, keptFences, lives[i].Joined)
+			default:
+				continue
 			}
-			delete(m.receipts, old)
+			lives[i].Owner, lives[i].Joined = to, now
 		}
 	}
-	longest := time.Duration(0)
-	for _, l := range lengths {
-		longest = max(longest, l)
-	}
-	m.forwards[from] = forward{To: to, Until: now.Add(longest)}
-	delete(m.forwards, to) // the new hash is a live key again, as after a rotation back to it
+	m.lives[from] = append(m.lives[from], life{Owner: to, Retired: now, Joined: now, Floors: movedFences})
 	m.mu.Unlock()
 	return m.Save()
 }
 
-// mergeWindows joins a moved window into the one already on the new hash:
-// both open add up in the older one; otherwise the open one wins, and of two
-// expired ones the later keeps its fence.
-func mergeWindows(kind Kind, now time.Time, moved, existing Window) Window {
-	if existing.ID == "" {
-		return moved
+// Issue records that hash became a key again (a key created with a value
+// that was rotated away): records it makes from now on use its own windows,
+// while those requested before stay with the key its old spend went to. It
+// saves before it returns.
+func (m *Meter) Issue(hash string) error {
+	if m == nil {
+		return ErrUnavailable
 	}
-	movedOpen, existingOpen := moved.At(kind, now).ID != "", existing.At(kind, now).ID != ""
+	m.mu.Lock()
+	changed := m.issueLocked(hash, m.now())
+	m.mu.Unlock()
+	if !changed {
+		return nil
+	}
+	return m.Save()
+}
+
+// issueLocked ends hash's current life at now and reports whether it had one.
+func (m *Meter) issueLocked(hash string, now time.Time) bool {
+	lives := m.lives[hash]
+	if n := len(lives); n > 0 && lives[n-1].Until.IsZero() && !lives[n-1].over(now) {
+		lives[n-1].Until = now
+		return true
+	}
+	return false
+}
+
+// joinSide is what one hash brings to a rotation in one kind: its stored
+// window, its last reset, and the fence below which its own records are not
+// charged (an expired window's end, an open window's floor, or the reset).
+type joinSide struct {
+	window  Window
+	receipt Receipt
+	fence   time.Time
+}
+
+// takeLocked removes k's window and receipt and returns them with k's fence.
+func (m *Meter) takeLocked(k windowKey, now time.Time) joinSide {
+	side := joinSide{window: m.windows[k], receipt: m.receipts[k]}
+	delete(m.windows, k)
+	delete(m.receipts, k)
+	if side.window.ID != "" {
+		if side.window.At(k.kind, now).ID == "" {
+			side.fence = side.window.ResetsAt(k.kind)
+		} else {
+			side.fence = side.window.Floor
+		}
+	}
+	if side.receipt.At.After(side.fence) {
+		side.fence = side.receipt.At
+	}
+	return side
+}
+
+// withFences raises a life's floors to the fences its old owner set after
+// the life joined it; a fence from before was the old owner's own.
+func withFences(floors, fences map[Kind]time.Time, joined time.Time) map[Kind]time.Time {
+	out := make(map[Kind]time.Time, len(floors)+len(fences))
+	for k, v := range floors {
+		out[k] = v
+	}
+	for k, v := range fences {
+		if v.After(joined) && v.After(out[k]) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// joinWindows gives the new owner one window from the rotated key's (moved)
+// and the one it already had (kept). Both open add up in the older; else the
+// open one, or kept to fence the new owner's own late records. The moved
+// side's fence goes with the rotated hash's life, not on the window, so it
+// never drops a record of the new owner's own.
+func joinWindows(kind Kind, now time.Time, moved, kept Window) Window {
+	movedOpen, keptOpen := moved.At(kind, now).ID != "", kept.At(kind, now).ID != ""
 	switch {
-	case movedOpen && existingOpen:
-		base, other := moved, existing
-		if other.StartedAt.Before(base.StartedAt) {
-			base, other = other, base
+	case movedOpen && keptOpen:
+		base, other := kept, moved
+		if moved.StartedAt.Before(kept.StartedAt) {
+			base, other = moved, kept
 		}
 		base.Spent = base.Spent.plus(other.Spent)
 		for _, name := range other.Unpriced {
 			base.Unpriced = withUnpriced(base.Unpriced, name)
 		}
+		base.Floor = kept.Floor
 		return base
-	case existingOpen:
-		return existing
 	case movedOpen:
+		moved.Floor = time.Time{}
+		if kept.ID != "" {
+			moved.Floor = kept.ResetsAt(kind)
+		}
 		return moved
-	case existing.StartedAt.After(moved.StartedAt):
-		return existing
 	default:
-		return moved
+		return kept
 	}
 }
+
+// CanCount reports whether the meter can count spend: it is open and holds
+// a price book, which names at least one model. Admission, the usage
+// endpoints and management all ask it.
+func (m *Meter) CanCount() bool { return m.Prices() != nil }
 
 // Prices returns the current price book, nil before the first push.
 func (m *Meter) Prices() *PriceBook {
@@ -945,7 +1080,7 @@ func (m *Meter) Prices() *PriceBook {
 // version is a no-op.
 func (m *Meter) SetPrices(doc PriceBookDoc) error {
 	if m == nil {
-		return errors.New("key spend meter is unavailable")
+		return ErrUnavailable
 	}
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
@@ -967,7 +1102,8 @@ func (m *Meter) SetPrices(doc PriceBookDoc) error {
 	return nil
 }
 
-// Save writes every window and receipt in one transaction. It holds saveMu
+// Save writes every window, receipt and life in one transaction, dropping
+// the lives that are over. It holds saveMu
 // from the snapshot to the commit, so a reset can't commit in between and be
 // overwritten by this older snapshot.
 func (m *Meter) Save() error {
@@ -994,13 +1130,20 @@ func (m *Meter) Save() error {
 		receipts = append(receipts, receiptRow{k, r})
 	}
 	now := m.now()
-	forwards := make(map[string]forward, len(m.forwards))
-	for from, f := range m.forwards {
-		if !now.Before(f.Until) {
-			delete(m.forwards, from)
+	lives := make(map[string][]byte, len(m.lives))
+	for hash, list := range m.lives {
+		list = slices.DeleteFunc(list, func(l life) bool { return l.over(now) })
+		if len(list) == 0 {
+			delete(m.lives, hash)
 			continue
 		}
-		forwards[from] = f
+		m.lives[hash] = list
+		data, err := json.Marshal(list)
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		lives[hash] = data
 	}
 	m.mu.Unlock()
 	if afterSnapshot != nil {
@@ -1013,7 +1156,7 @@ func (m *Meter) Save() error {
 		if _, err := tx.Exec(`DELETE FROM receipts`); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM forwards`); err != nil {
+		if _, err := tx.Exec(`DELETE FROM lives`); err != nil {
 			return err
 		}
 		for _, row := range windows {
@@ -1033,8 +1176,8 @@ func (m *Meter) Save() error {
 				return err
 			}
 		}
-		for from, f := range forwards {
-			if _, err := tx.Exec(`INSERT INTO forwards (from_hash, to_hash, until) VALUES (?, ?, ?)`, from, f.To, f.Until.UnixNano()); err != nil {
+		for hash, data := range lives {
+			if _, err := tx.Exec(`INSERT INTO lives (key_hash, lives) VALUES (?, ?)`, hash, string(data)); err != nil {
 				return err
 			}
 		}

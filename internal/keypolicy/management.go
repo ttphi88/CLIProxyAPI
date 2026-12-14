@@ -162,7 +162,7 @@ func (a *ManagementAPI) putPolicy(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "invalid_policy", err.Error())
 		return
 	}
-	if a.refuseLimitWithoutPrices(c, id, *body.Policy) {
+	if a.refuseLimitWithoutPrices(c, a.keptLimit(id), body.Policy.WeeklyLimit) {
 		return
 	}
 	var entry Entry
@@ -267,10 +267,11 @@ func (a *ManagementAPI) createKey(c *gin.Context) {
 		}
 	}
 	hash := HashKey(key)
-	if body.Policy != nil && a.refuseLimitWithoutPrices(c, PolicyID{Hash: hash}, *body.Policy) {
+	if !a.meterOrUnavailable(c) || a.refuseLimitWithoutPrices(c, nil, a.newKeyLimit(body.Policy)) {
 		return
 	}
 	var entry *Entry
+	var issueErr error
 	keys, err := a.Keys.ChangeAPIKeys(c.Request.Context(), func(keys []string) ([]string, error) {
 		if listsKey(keys, key) {
 			return nil, errKeyExists
@@ -287,14 +288,24 @@ func (a *ManagementAPI) createKey(c *gin.Context) {
 		} else if errDel := a.deleteForHash(hash); errDel != nil {
 			return nil, errDel
 		}
+		// A value rotated away earlier gets its own spend windows again. Last
+		// and under the key-list lock, so it orders with every rotation; an
+		// unsaved key list leaves a hash that is no key on its own windows,
+		// which nothing charges.
+		issueErr = a.Meter.Issue(string(hash))
 		return append(keys, key), nil
 	})
 	if err != nil {
 		a.writeKeyChangeError(c, err)
 		return
 	}
+	resp := KeyChangeResponse{APIKeys: keys, KeyHash: hash, Entry: entry}
+	if issueErr != nil {
+		log.WithField("key_hash", hash).WithError(issueErr).Error("key policy: key created but its spend ownership was not saved")
+		resp.Warning = "the key was created, but saving its spend ownership failed: " + issueErr.Error()
+	}
 	log.WithField("key_hash", hash).Info("key policy: key created")
-	c.JSON(http.StatusOK, KeyChangeResponse{APIKeys: keys, KeyHash: hash, Entry: entry})
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *ManagementAPI) rotateKey(c *gin.Context) {
@@ -312,8 +323,14 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 		return
 	}
 	newHash := HashKey(newKey)
+	// The spend moves with the key or the rotation doesn't happen.
+	if !a.meterOrUnavailable(c) {
+		return
+	}
 	var entry *Entry
 	var oldEntry *Entry
+	moved := false
+	var moveErr error
 	keys, err := a.Keys.ChangeAPIKeys(c.Request.Context(), func(keys []string) ([]string, error) {
 		if !activeHashes(keys)[oldHash] {
 			return nil, errKeyNotFound
@@ -347,9 +364,15 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 				next = append(next, newKey)
 			}
 		}
+		// The spend moves last and under the key-list lock, so rotations
+		// reach the meter in the order they reach the key list.
+		moved, moveErr = true, a.Meter.Move(string(oldHash), string(newHash))
 		return next, nil
 	})
 	if err != nil {
+		if moved {
+			a.undoMove(oldHash, newHash)
+		}
 		a.writeKeyChangeError(c, err)
 		return
 	}
@@ -357,9 +380,9 @@ func (a *ManagementAPI) rotateKey(c *gin.Context) {
 	if oldEntry != nil && oldHash != newHash {
 		resp.Warning = a.removeOrphan(oldHash)
 	}
-	if errMove := a.Meter.Move(string(oldHash), string(newHash)); errMove != nil {
-		log.WithField("old_key_hash", oldHash).WithField("key_hash", newHash).WithError(errMove).Error("key policy: key rotated but its spend window was not saved")
-		resp.Warning = strings.TrimSpace(resp.Warning + " the key was rotated, but saving its spend window failed: " + errMove.Error())
+	if moveErr != nil {
+		log.WithField("old_key_hash", oldHash).WithField("key_hash", newHash).WithError(moveErr).Error("key policy: key rotated but its spend window was not saved")
+		resp.Warning = strings.TrimSpace(resp.Warning + " the key was rotated, but saving its spend window failed: " + moveErr.Error())
 	}
 	log.WithField("old_key_hash", oldHash).WithField("key_hash", newHash).Info("key policy: key rotated")
 	c.JSON(http.StatusOK, resp)
@@ -390,6 +413,21 @@ func (a *ManagementAPI) deleteKey(c *gin.Context) {
 	resp := KeyChangeResponse{APIKeys: keys, KeyHash: hash, Warning: a.removeOrphan(hash)}
 	log.WithField("key_hash", hash).Info("key policy: key deleted")
 	c.JSON(http.StatusOK, resp)
+}
+
+// undoMove gives the spend back to the old key after the key list it moved
+// with was not saved. It runs under the key-list lock and only while the old
+// key is still a key and the new one isn't, so it can't undo a later change.
+func (a *ManagementAPI) undoMove(oldHash, newHash KeyHash) {
+	var err error
+	a.Keys.WithAPIKeys(func(keys []string) {
+		if active := activeHashes(keys); active[oldHash] && !active[newHash] {
+			err = a.Meter.Move(string(newHash), string(oldHash))
+		}
+	})
+	if err != nil {
+		log.WithField("key_hash", oldHash).WithError(err).Error("key policy: the rotation failed and giving the spend back was not saved")
+	}
 }
 
 // putForHash writes policy as the key's own entry, overwriting an inert one.

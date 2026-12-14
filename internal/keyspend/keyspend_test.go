@@ -321,8 +321,12 @@ func TestMoveGivesTheWindowToTheNewHash(t *testing.T) {
 	if s := standing(t, m, "new"); !reflect.DeepEqual(s.Window, before.Window) {
 		t.Fatalf("the new key: %+v, want %+v", s.Window, before.Window)
 	}
-	if s := standing(t, m, "old"); s.ID != "" {
-		t.Fatalf("the old key still has a window: %+v", s)
+	// The old hash uses the new key's windows, so admission and charging agree on it.
+	if s := standing(t, m, "old"); !reflect.DeepEqual(s.Window, before.Window) {
+		t.Fatalf("the old key reads %+v, want the new key's window %+v", s.Window, before.Window)
+	}
+	if _, has := m.Windows(c.at)[HashKey("old")]; has {
+		t.Fatal("the old hash still owns a window")
 	}
 	reopened := openMeter(t, path, c) // Move saves before it returns
 	if s := standing(t, reopened, "new"); !reflect.DeepEqual(s.Window, before.Window) {
@@ -533,15 +537,15 @@ func TestLateRecordAfterRotationChargesTheNewKey(t *testing.T) {
 	if s := standing(t, m, "new"); s.Spent != 3*callCost {
 		t.Fatalf("new key spent %d after a late old-key record, want %d (old=%d)", s.Spent, 3*callCost, standing(t, m, "old").Spent)
 	}
-	if s := standing(t, m, "old"); s.ID != "" {
-		t.Fatalf("the old key opened %+v", s.Window)
+	if _, has := m.Windows(c.at)[HashKey("old")]; has {
+		t.Fatal("the old key opened a window of its own")
 	}
-	reopened := openMeter(t, path, c) // the move saved the merged window and the forward
+	reopened := openMeter(t, path, c) // the move saved the merged window and the old key's life
 	reopened.HandleUsage(t.Context(), call("old", t0.Add(time.Second)))
 	if s := standing(t, reopened, "new"); s.Spent != 3*callCost {
 		t.Fatalf("after a restart the new key spent %d, want %d", s.Spent, 3*callCost)
 	}
-	// A week after the move the forward is gone: the old key is its own again.
+	// A week after the move the life is over: the old key is its own again.
 	c.at = t0.Add(time.Minute + Weekly.Length())
 	reopened.HandleUsage(t.Context(), call("old", c.at))
 	if s := standing(t, reopened, "old"); s.Spent != callCost {
@@ -664,5 +668,124 @@ func TestRotationBackToAnEarlierKeyEndsItsForward(t *testing.T) {
 	m.HandleUsage(t.Context(), call("b", t0)) // a call on b that started before b was rotated away
 	if s := standing(t, m, "a"); s.Spent != 3*callCost {
 		t.Fatalf("key a spent %d, want %d (b=%d)", s.Spent, 3*callCost, standing(t, m, "b").Spent)
+	}
+}
+
+// A chain of rotations, however long, leaves every old hash pointing at the
+// current key: a late record of the first key is charged to the last.
+func TestLateRecordAfterAChainOfRotationsChargesTheCurrentKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	const keys = "abcdefghijklmnopqrstu" // 20 rotations
+	for i := 0; i+1 < len(keys); i++ {
+		if err := m.Move(HashKey(keys[i:i+1]), HashKey(keys[i+1:i+2])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.HandleUsage(t.Context(), call("a", t0))
+	if got := standing(t, m, "u").Spent; got != callCost {
+		t.Fatalf("the current key spent %d, want %d (the second-to-last %d)", got, callCost, standing(t, m, "t").Spent)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openMeter(t, path, c)
+	reopened.HandleUsage(t.Context(), call("j", t0))
+	if got := standing(t, reopened, "u").Spent; got != 2*callCost {
+		t.Fatalf("after a restart the current key spent %d, want %d", got, 2*callCost)
+	}
+}
+
+// A rotation joining an expired week with an open one keeps each side's
+// boundary for that side's late records, in both directions and across a
+// restart; a late record from inside the other side's week still counts.
+func TestRotationKeepsEachSidesExpiredWeek(t *testing.T) {
+	end := t0.Add(Weekly.Length())
+	t.Run("the rotated key's week expired", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), File)
+		c := &clock{at: t0}
+		m := openMeter(t, path, c)
+		if err := m.SetPrices(book()); err != nil {
+			t.Fatal(err)
+		}
+		m.HandleUsage(t.Context(), call("a", t0))
+		c.at = end.Add(time.Minute)
+		m.HandleUsage(t.Context(), call("b", end.Add(-5*time.Minute))) // b's week opens now, with a call from 5 minutes ago
+		if err := m.Move(HashKey("a"), HashKey("b")); err != nil {
+			t.Fatal(err)
+		}
+		for name, mm := range map[string]*Meter{"after the move": m, "after a restart": openMeter(t, path, c)} {
+			mm.HandleUsage(t.Context(), call("a", end.Add(-2*time.Minute)))
+			if got := standing(t, mm, "b").Spent; got != callCost {
+				t.Fatalf("%s: a record from a's expired week made b spend %d, want %d", name, got, callCost)
+			}
+			mm.HandleUsage(t.Context(), call("b", end.Add(-2*time.Minute)))
+			if got := standing(t, mm, "b").Spent; got != 2*callCost {
+				t.Fatalf("%s: b's own late record left b at %d, want %d", name, got, 2*callCost)
+			}
+		}
+	})
+	t.Run("the new key's week expired", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), File)
+		c := &clock{at: t0}
+		m := openMeter(t, path, c)
+		if err := m.SetPrices(book()); err != nil {
+			t.Fatal(err)
+		}
+		m.HandleUsage(t.Context(), call("b", t0))
+		c.at = end.Add(-5 * time.Minute)
+		m.HandleUsage(t.Context(), call("a", c.at)) // a's week opens before b's ends
+		c.at = end.Add(time.Minute)
+		if err := m.Move(HashKey("a"), HashKey("b")); err != nil {
+			t.Fatal(err)
+		}
+		for name, mm := range map[string]*Meter{"after the move": m, "after a restart": openMeter(t, path, c)} {
+			mm.HandleUsage(t.Context(), call("b", end.Add(-2*time.Minute)))
+			if got := standing(t, mm, "b").Spent; got != callCost {
+				t.Fatalf("%s: a record from b's expired week made b spend %d, want %d", name, got, callCost)
+			}
+			mm.HandleUsage(t.Context(), call("a", end.Add(-2*time.Minute)))
+			if got := standing(t, mm, "b").Spent; got != 2*callCost {
+				t.Fatalf("%s: a's late record from its open week left b at %d, want %d", name, got, 2*callCost)
+			}
+		}
+	})
+}
+
+// A key created again with a value that was rotated away uses its own
+// windows: its spend counts against its own limit, while a record its old
+// life requested still goes to the key that life's spend moved to.
+func TestReissuedKeyUsesItsOwnWindows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("a", t0))
+	c.at = t0.Add(time.Minute)
+	if err := m.Move(HashKey("a"), HashKey("b")); err != nil {
+		t.Fatal(err)
+	}
+	c.at = t0.Add(2 * time.Minute)
+	if err := m.Issue(HashKey("a")); err != nil {
+		t.Fatal(err)
+	}
+	c.at = t0.Add(3 * time.Minute)
+	m.HandleUsage(t.Context(), call("a", c.at))
+	if a, b := standing(t, m, "a").Spent, standing(t, m, "b").Spent; a != callCost || b != callCost {
+		t.Fatalf("after the new a's call: a=%d b=%d, want %d each", a, b, callCost)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openMeter(t, path, c)
+	reopened.HandleUsage(t.Context(), call("a", t0.Add(30*time.Second))) // the old a's call, before its rotation
+	if a, b := standing(t, reopened, "a").Spent, standing(t, reopened, "b").Spent; a != callCost || b != 2*callCost {
+		t.Fatalf("after the old a's late record: a=%d b=%d, want a=%d b=%d", a, b, callCost, 2*callCost)
 	}
 }

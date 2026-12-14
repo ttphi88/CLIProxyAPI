@@ -25,8 +25,11 @@ import (
 )
 
 // heldTurnExecutor streams one turn that finishes only when release closes:
-// it publishes the turn's usage, then completes it.
-type heldTurnExecutor struct{ started, release chan struct{} }
+// it publishes the turn's usage, sends before (when set), then completes it.
+type heldTurnExecutor struct {
+	started, release chan struct{}
+	before           []byte
+}
 
 func (e *heldTurnExecutor) Identifier() string { return "codex" }
 func (e *heldTurnExecutor) Execute(context.Context, *auth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
@@ -40,6 +43,9 @@ func (e *heldTurnExecutor) ExecuteStream(ctx context.Context, _ *auth.Auth, _ co
 		<-e.release
 		coreusage.PublishRecord(ctx, coreusage.Record{Model: "stop-model", Provider: "codex", RequestedAt: time.Now(),
 			Detail: coreusage.Detail{InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500}})
+		if len(e.before) > 0 {
+			chunks <- coreexecutor.StreamChunk{Payload: e.before}
+		}
 		chunks <- coreexecutor.StreamChunk{Payload: []byte(`{"type":"response.completed","response":{"id":"r1","output":[]}}`)}
 	}()
 	return &coreexecutor.StreamResult{Chunks: chunks}, nil
@@ -147,7 +153,8 @@ func TestGracefulStopClosesAnIdleWebsocketAtOnce(t *testing.T) {
 	}
 }
 
-// With no budget left, a socket still running a turn is ended and Stop returns.
+// With no budget left, a socket still running a turn is ended and Stop
+// returns; the client sees its socket close while the turn is still held.
 func TestGracefulStopEndsATurnPastTheBudget(t *testing.T) {
 	s, _, exec, dial := stopServer(t, 0)
 	t.Cleanup(func() { close(exec.release) })
@@ -165,6 +172,45 @@ func TestGracefulStopEndsATurnPastTheBudget(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Stop waited on a turn past its budget")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, msg, err := conn.ReadMessage()
+		var netErr interface{ Timeout() bool }
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatal("the socket of a turn past its budget is still open after Stop returned")
+		}
+		if err != nil {
+			break
+		}
+		t.Logf("before the close: %s", msg)
+	}
+}
+
+// A handler blocked writing to a client that doesn't read is released at
+// the budget: Stop returns before the client closes (review r2, A7).
+func TestGracefulStopReleasesAWriteBlockedOnTheClient(t *testing.T) {
+	s, _, exec, dial := stopServer(t, 1)
+	exec.before = []byte(`{"type":"response.output_text.delta","delta":"` + strings.Repeat("x", 16<<20) + `"}`)
+	conn := dial()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"stop-model","input":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-exec.started
+	close(exec.release)
+	if _, _, err := conn.NextReader(); err != nil { // the delta's first bytes, left unread
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Stop(context.Background()) }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		_ = conn.Close()
+		t.Fatalf("Stop with a 1 s budget still waiting after 4 s, returned only after the client closed: %v", <-stopped)
 	}
 }
 

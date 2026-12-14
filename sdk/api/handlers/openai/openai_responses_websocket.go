@@ -571,8 +571,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	// Apply the policy before routing so plugin callbacks inherit it as well.
 	socketCtx, cancelSocket := context.WithCancelCause(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
 	defer cancelSocket(nil)
-	stopping, leaveSessions := h.trackWebsocketSession(cancelSocket) // fork: key spend: a graceful stop drains the socket
-	defer leaveSessions()                                            // fork: key spend
+	stopping, leaveSessions := h.trackWebsocketSession(c, writer, cancelSocket) // fork: key spend: a graceful stop drains the socket
+	defer leaveSessions()                                                       // fork: key spend
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
 	upgradeScope := ""
@@ -904,6 +904,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 		if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
 			continue
+		}
+		if websocketStopFrom(c).refusesTurn() { // fork: key spend: a request queued when a stop began starts no turn
+			return
 		}
 		updateKeepAlive()
 		// log.Infof(
@@ -1245,6 +1248,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			cliCtx = cliproxyexecutor.WithLocalWebsocketTurnTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithWebsocketInputEpoch(cliCtx, &inputEpoch, msgEpoch)
+			var spendTurn *responsesWebsocketActiveTurnDisconnectState // fork: key spend: the bound route a duplex turn is priced by
 			if duplexInput != nil {
 				cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
 				cliCtx = cliproxyexecutor.WithWebsocketAuthCheck(cliCtx, func(authID string) bool {
@@ -1261,7 +1265,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if errAuth == nil {
-						errAuth = h.keySpendTurn(boundPrincipal, modelName, turnPayload) // fork: key spend: a limit set while the socket is open applies to its next turn
+						errAuth = h.keySpendTurn(c, boundPrincipal, spendTurn, turnPayload) // fork: key spend: a stop, or a limit set while the socket is open, applies to its next turn
 					}
 					if errAuth == nil {
 						return nil, nil
@@ -1282,6 +1286,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				nativeWebsocketPassthrough:           nativeWebsocketPassthrough,
 				requestRequiresCurrentUpstreamSocket: requestRequiresCurrentUpstreamWebsocket,
 			}
+			spendTurn = turnDisconnectState // fork: key spend
 			if initialTarget, ok := h.ResolveExecutionPoolTarget(disconnectCtx, h.HandlerType(), modelName, requestJSON); ok {
 				captured := initialTarget
 				turnDisconnectState.poolTarget.Store(&captured)

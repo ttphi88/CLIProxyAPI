@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -280,4 +281,121 @@ func TestSpendUnavailableTellsAMissingMeterFromAnUncappedKey(t *testing.T) {
 	if noBook := NewEnforcer(e.store, nil).WithMeter(meter); !noBook.SpendUnavailable("capped") || noBook.SpendUnavailable("free") {
 		t.Fatal("without a price book: want only the capped key unavailable")
 	}
+}
+
+// priceM pushes a book pricing m at $1,000/M input and $2,000/M output, so a
+// charge costs 12×1000 + 7×2000 micro-dollars.
+func priceM(t *testing.T, meter *keyspend.Meter) {
+	t.Helper()
+	if err := meter.SetPrices(keyspend.PriceBookDoc{Version: "v1", Models: map[string]keyspend.ModelPrice{
+		"m": {Tariff: keyspend.Tariff{Rates: keyspend.Rates{Input: 1000, Output: 2000}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const chargeCost = keyspend.Micros(12*1000 + 7*2000)
+
+func rotatePath(key string) string { return "/key-policies/keys/" + string(HashKey(key)) + "/rotate" }
+
+// A key created again with a value that was rotated away is held to its own
+// limit, and its calls don't spend the key the old value became (review r2, A1).
+func TestReissuedKeyIsHeldToItsOwnLimit(t *testing.T) {
+	h := newMgmtHarness(t, emptyDocument, "a")
+	priceM(t, h.meter)
+	if code, body := h.do(http.MethodPost, rotatePath("a"), `{"new_key":"b"}`); code != http.StatusOK {
+		t.Fatalf("rotate: %d %v", code, body)
+	}
+	if code, body := h.do(http.MethodPost, "/key-policies/keys", `{"key":"a","policy":{"models":{"mode":"all"},"weekly_limit":{"usd":0.01}}}`); code != http.StatusOK {
+		t.Fatalf("create: %d %v", code, body)
+	}
+	charge(t, h.meter, "a")
+	if refusal := NewEnforcer(h.store, nil).WithMeter(h.meter).AdmitSpend("a", "claude", []string{"m"}); refusal == nil {
+		t.Fatalf("the new a, over its $0.01 limit, was admitted (b spent %d)", h.meter.Windows(time.Now())[string(HashKey("b"))][keyspend.Weekly].Spent)
+	}
+	if got := h.meter.Windows(time.Now())[string(HashKey("b"))][keyspend.Weekly].Spent; got != 0 {
+		t.Fatalf("the new a's call charged b %d", got)
+	}
+}
+
+// A rotation that lands right after another rotation's key-list change finds
+// the spend already on the key it rotates, so the active key keeps all of it
+// and the key in between has none (review r2, A2).
+func TestOverlappingRotationsKeepTheSpendOnTheActiveKey(t *testing.T) {
+	h, hk := newHookHarness(t, "a")
+	priceM(t, h.meter)
+	charge(t, h.meter, "a")
+	hk.afterUnlock = func() {
+		if code, body := h.do(http.MethodPost, rotatePath("b"), `{"new_key":"c"}`); code != http.StatusOK {
+			t.Errorf("rotate b to c: %d %v", code, body)
+		}
+	}
+	if code, body := h.do(http.MethodPost, rotatePath("a"), `{"new_key":"b"}`); code != http.StatusOK {
+		t.Fatalf("rotate a to b: %d %v", code, body)
+	}
+	charge(t, h.meter, "a") // a call a started before its rotation
+	windows := h.meter.Windows(time.Now())
+	if got := hk.APIKeys(); !slices.Equal(got, []string{"c"}) {
+		t.Fatalf("keys %v, want [c]", got)
+	}
+	if got := windows[string(HashKey("c"))][keyspend.Weekly].Spent; got != 2*chargeCost {
+		t.Fatalf("c spent %d, want %d (b has %+v)", got, 2*chargeCost, windows[string(HashKey("b"))])
+	}
+	if w, has := windows[string(HashKey("b"))]; has {
+		t.Fatalf("b, no longer a key, has %+v", w)
+	}
+}
+
+// Without a meter a rotation, which can't move the key's spend, is refused
+// before the key list changes, and so is a key creation (review r2, A4).
+func TestKeyChangesWithoutAMeterAreRefusedFirst(t *testing.T) {
+	h := newMgmtHarness(t, emptyDocument, "a")
+	offline := &mgmtHarness{t: t, engine: gin.New(), store: h.store, keys: h.keys}
+	(&ManagementAPI{Store: h.store, Keys: h.keys}).RegisterRoutes(offline.engine.Group("/v0/management"))
+	if code, body := offline.do(http.MethodPost, rotatePath("a"), `{"new_key":"b"}`); code != http.StatusServiceUnavailable || body["error"] != "key_spend_unavailable" {
+		t.Fatalf("rotate without a meter: %d %v, want 503 key_spend_unavailable", code, body)
+	}
+	if code, body := offline.do(http.MethodPost, "/key-policies/keys", `{"key":"n"}`); code != http.StatusServiceUnavailable || body["error"] != "key_spend_unavailable" {
+		t.Fatalf("create without a meter: %d %v, want 503 key_spend_unavailable", code, body)
+	}
+	if got := h.keys.APIKeys(); !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("keys %v, want [a]", got)
+	}
+}
+
+// A key created with a weekly limit, its own or the default's, needs a book
+// that prices something, whatever entry its hash had (review r2, A11). A
+// book without models is refused like any other bad book.
+func TestCreatingACappedKeyNeedsUsablePrices(t *testing.T) {
+	create := func(h *mgmtHarness, body string) (int, map[string]any) {
+		return h.do(http.MethodPost, "/key-policies/keys", body)
+	}
+	capped := `{"key":"a","policy":{"models":{"mode":"all"},"weekly_limit":{"usd":5}}}`
+	t.Run("over an inert entry with the same limit", func(t *testing.T) {
+		h := newMgmtHarness(t, emptyDocument)
+		if _, err := h.store.Put(PolicyID{Hash: HashKey("a")}, cappedPolicy(5), 0); err != nil {
+			t.Fatal(err)
+		}
+		if code, body := create(h, capped); code != http.StatusBadRequest || body["error"] != "price_book_missing" {
+			t.Fatalf("create: %d %v, want 400 price_book_missing", code, body)
+		}
+		if got := h.keys.APIKeys(); len(got) != 0 {
+			t.Fatalf("keys %v, want none", got)
+		}
+	})
+	t.Run("on the default's limit", func(t *testing.T) {
+		h := newMgmtHarness(t, `{"schema":2,"default":{"models":{"mode":"all"},"weekly_limit":{"usd":5},"revision":1,"updated_at":"2026-12-03T10:00:00Z"},"keys":{}}`)
+		if code, body := create(h, `{"key":"a"}`); code != http.StatusBadRequest || body["error"] != "price_book_missing" {
+			t.Fatalf("create: %d %v, want 400 price_book_missing", code, body)
+		}
+	})
+	t.Run("after a book without models", func(t *testing.T) {
+		h := newMgmtHarness(t, emptyDocument)
+		if code, body := h.do(http.MethodPut, "/key-policies/prices", `{"version":"v","models":{}}`); code != http.StatusBadRequest || body["error"] != "invalid_price_book" {
+			t.Fatalf("an empty book: %d %v, want 400 invalid_price_book", code, body)
+		}
+		if code, body := create(h, capped); code != http.StatusBadRequest || body["error"] != "price_book_missing" {
+			t.Fatalf("create: %d %v, want 400 price_book_missing", code, body)
+		}
+	})
 }

@@ -340,8 +340,12 @@ func newHookHarness(t *testing.T, keys ...string) (*mgmtHarness, *hookKeys) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	hk := &hookKeys{keys: keys}
-	h := &mgmtHarness{t: t, engine: gin.New(), store: OpenStore(writePolicyFile(t, emptyDocument))}
-	api := &ManagementAPI{Store: h.store, Keys: hk}
+	meter, err := keyspend.Open(filepath.Join(t.TempDir(), keyspend.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &mgmtHarness{t: t, engine: gin.New(), store: OpenStore(writePolicyFile(t, emptyDocument)), meter: meter}
+	api := &ManagementAPI{Store: h.store, Keys: hk, Meter: meter}
 	api.RegisterRoutes(h.engine.Group("/v0/management"))
 	return h, hk
 }
