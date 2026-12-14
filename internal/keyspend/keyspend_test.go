@@ -143,6 +143,28 @@ func TestResetCommitsBeforeItAnswers(t *testing.T) {
 	}
 }
 
+// A reset whose write fails answers the error and leaves the window as it
+// was, so the dashboard and CPA agree; a reset that answered before its
+// write could not report it.
+func TestResetReportsAFailedWrite(t *testing.T) {
+	c := &clock{at: t0}
+	m := openMeter(t, filepath.Join(t.TempDir(), File), c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("k", t0))
+	before := standing(t, m, "k")
+	if err := m.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reset(HashKey("k"), Weekly, before.ID); err == nil {
+		t.Fatal("Reset with a closed file answered nil, want the write error")
+	}
+	if s := standing(t, m, "k"); s.Window != before.Window {
+		t.Fatalf("after a failed reset: %+v, want %+v kept", s.Window, before.Window)
+	}
+}
+
 func TestRetriedResetKeepsTheNewerWindow(t *testing.T) {
 	c := &clock{at: t0}
 	m := openMeter(t, filepath.Join(t.TempDir(), File), c)
