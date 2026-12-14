@@ -146,8 +146,15 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
 	}
 
+	stopping := websocketStopFrom(c).drainingChan() // fork: key spend: a stop ends an idle duplex stream
 	for {
 		select {
+		case <-stopping: // fork: key spend
+			if opts.duplexStream != nil && opts.duplexStream() && turnEnded { // fork: key spend
+				cancel(nil)                                                                                // fork: key spend
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil // fork: key spend
+			}
+			stopping = nil // fork: key spend: a turn in flight ends the stream when it completes
 		case interruptPayload := <-localFrames:
 			if turnEnded {
 				// The frame was claimed before the terminal payload landed, so
@@ -380,7 +387,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 				}
 			}
-			if sawCompletionEvent && (opts.duplexStream == nil || !opts.duplexStream()) && opts.canComplete != nil && opts.canComplete() {
+			if sawCompletionEvent && (opts.duplexStream == nil || !opts.duplexStream() || websocketStopFrom(c).isDraining()) && opts.canComplete != nil && opts.canComplete() { // fork: key spend: a stop ends a duplex stream after its turn
 				if pendingErrMsg, hasPending := handlers.PendingStreamError(errs); hasPending {
 					return handleErr(pendingErrMsg)
 				}

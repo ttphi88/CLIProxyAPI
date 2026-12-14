@@ -92,28 +92,50 @@ func windowView(w keyspend.Window) *spendWindowView {
 		UnpricedModels: append([]string{}, w.Unpriced...)}
 }
 
-// refuseLimitWithoutPrices answers 400 price_book_missing when p sets a weekly
-// limit other than the one stored for id while CPA has no price book: every
-// call of the key would get 503 until CPAMP pushes prices. It reports whether
-// it answered.
-func (a *ManagementAPI) refuseLimitWithoutPrices(c *gin.Context, id PolicyID, p Policy) bool {
-	if p.WeeklyLimit == nil || a.Meter.Prices() != nil {
+// refuseLimitWithoutPrices answers 400 price_book_missing when limit, the
+// weekly limit a key would get, is set while the meter can't count spend
+// (keyspend.Meter.CanCount): every call of the key would get 503. kept is the
+// limit an edit of an active key's or the default's existing policy keeps,
+// which is allowed unchanged; nil for anything else. It reports whether it
+// answered.
+func (a *ManagementAPI) refuseLimitWithoutPrices(c *gin.Context, kept, limit *WeeklyLimit) bool {
+	if limit == nil || a.Meter.CanCount() || (kept != nil && *kept == *limit) {
 		return false
-	}
-	if doc, err := a.Store.Document(); err == nil {
-		current := doc.Default
-		if !id.IsDefault {
-			current = nil
-			if entry, ok := doc.Keys[id.Hash]; ok {
-				current = &entry
-			}
-		}
-		if current != nil && current.WeeklyLimit != nil && *current.WeeklyLimit == *p.WeeklyLimit {
-			return false
-		}
 	}
 	writeError(c, http.StatusBadRequest, "price_book_missing", "CPA has no price book yet, so it can't count a weekly limit; push prices first")
 	return true
+}
+
+// keptLimit is the weekly limit stored for id when id is the default or an
+// active key, the policies an edit may keep while there are no prices.
+func (a *ManagementAPI) keptLimit(id PolicyID) *WeeklyLimit {
+	doc, err := a.Store.Document()
+	if err != nil {
+		return nil
+	}
+	if id.IsDefault {
+		if doc.Default == nil {
+			return nil
+		}
+		return doc.Default.WeeklyLimit
+	}
+	entry, ok := doc.Keys[id.Hash]
+	if !ok || !activeHashes(a.Keys.APIKeys())[id.Hash] {
+		return nil
+	}
+	return entry.WeeklyLimit
+}
+
+// newKeyLimit is the weekly limit a key created with policy gets: its own, or
+// the default's when it has none.
+func (a *ManagementAPI) newKeyLimit(policy *Policy) *WeeklyLimit {
+	if policy != nil {
+		return policy.WeeklyLimit
+	}
+	if doc, err := a.Store.Document(); err == nil && doc.Default != nil {
+		return doc.Default.WeeklyLimit
+	}
+	return nil
 }
 
 // usage lists every current client key with its weekly limit (its own or the

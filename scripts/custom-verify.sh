@@ -127,7 +127,7 @@ check() {
     sdk/cliproxy/usage/session_ids_test.go internal/redisqueue/plugin.go internal/reqlogapi cmd/reqlog-api
     internal/keyspend sdk/cliproxy/usage/accounting_sink.go sdk/cliproxy/usage/accounting_sink_test.go
     sdk/api/handlers/key_spend.go sdk/api/handlers/openai/openai_responses_websocket_keyspend.go
-    sdk/api/handlers/key_spend_test.go sdk/api/handlers/websocket_sessions.go sdk/api/handlers/gemini/key_spend_test.go
+    sdk/api/handlers/key_spend_test.go sdk/api/handlers/websocket_sessions.go sdk/api/handlers/websocket_sessions_test.go sdk/api/handlers/gemini/key_spend_test.go
     sdk/api/handlers/openai/openai_responses_websocket_keyspend_test.go sdk/cliproxy/auth/key_spend_models.go
     sdk/cliproxy/auth/key_spend_models_test.go internal/api/server_keyspend_test.go)
   gofmt_clean() {
@@ -145,11 +145,12 @@ check() {
   step "go test calls, session rule, Redis feed, reqlog-api, reqlog backfill" \
     go test ./internal/reqlogapi/... ./sdk/cliproxy/usage/ ./internal/redisqueue/ ./cmd/reqlog/
   step "go build ./cmd/..." go build -o /dev/null ./cmd/...
+  step "go build ./cmd/server without CGO" env CGO_ENABLED=0 go build -o /dev/null ./cmd/server
 }
 
 go_test_keypolicy() {
   go test ./internal/keypolicy/ ./internal/keyspend/ ./sdk/api/handlers/ && go test -run 'KeyReserve|BillingModels' ./sdk/cliproxy/auth/ &&
-    go test -run CappedKey ./sdk/api/handlers/gemini/ && go test -run DuplexTurn ./sdk/api/handlers/openai/
+    go test -run CappedKey ./sdk/api/handlers/gemini/ && go test -run 'DuplexTurn|DuplexSocket' ./sdk/api/handlers/openai/
 }
 
 # expect <description> <command...>: a smoke assertion.

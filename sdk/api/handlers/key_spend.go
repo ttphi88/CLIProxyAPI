@@ -16,13 +16,21 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
+// keySpendCappedKey marks the request's gin context once admission lets one
+// of its calls through under a weekly limit. The mark is the request's
+// decision for every copy of upstream headers after it (KeySpendUpstreamHeaders,
+// the error writers, the WebSocket's events), whatever happens to the key's
+// policy meanwhile; on a WebSocket it lasts for the socket.
+const keySpendCappedKey = "keyspend.capped"
+
 // admitKeySpend refuses a key at its weekly limit, or calling a model without
-// a price, before dispatch. An admitted key with a limit gets its limit
-// headers on the response now; WriteUpstreamHeaders and the error paths then
-// drop the account's.
+// a price, before dispatch. An admitted call of a key with a limit marks the
+// request capped and gets the key's limit headers on the response now;
+// WriteUpstreamHeaders and the error paths then drop the account's.
 func (h *BaseAPIHandler) admitKeySpend(ctx context.Context, entryProtocol string, billingModels []string) *interfaces.ErrorMessage {
 	if h == nil || h.KeyPolicy == nil {
 		return nil
@@ -31,14 +39,36 @@ func (h *BaseAPIHandler) admitKeySpend(ctx context.Context, entryProtocol string
 	if refusal := h.KeyPolicy.AdmitSpend(apiKey, entryProtocol, billingModels); refusal != nil {
 		return refusal
 	}
-	if headers := h.KeyPolicy.SpendHeaders(apiKey, entryProtocol); headers != nil {
-		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil {
-			for name, values := range headers {
-				ginCtx.Writer.Header()[name] = values
-			}
-		}
+	if !h.KeyPolicy.HasWeeklyLimit(apiKey) {
+		return nil
+	}
+	ginCtx := ginFrom(ctx)
+	if ginCtx == nil {
+		return nil
+	}
+	ginCtx.Set(keySpendCappedKey, true)
+	for name, values := range h.KeyPolicy.SpendHeaders(apiKey, entryProtocol) {
+		ginCtx.Writer.Header()[name] = values
 	}
 	return nil
+}
+
+func ginFrom(ctx context.Context) *gin.Context {
+	if ctx == nil {
+		return nil
+	}
+	ginCtx, _ := ctx.Value("gin").(*gin.Context)
+	return ginCtx
+}
+
+// keySpendCapped reports whether the request's account limit headers must
+// go: admission let one of its calls through under a weekly limit, or the
+// key has a limit now (one set while a WebSocket is open).
+func (h *BaseAPIHandler) keySpendCapped(c *gin.Context, apiKey string) bool {
+	if h == nil || h.KeyPolicy == nil {
+		return false
+	}
+	return (c != nil && c.GetBool(keySpendCappedKey)) || h.KeyPolicy.HasWeeklyLimit(apiKey)
 }
 
 // keySpendBillingModels names the models the call's usage records will be
@@ -52,17 +82,25 @@ func (h *BaseAPIHandler) keySpendBillingModels(ctx context.Context, providers []
 	if h == nil || h.KeyPolicy == nil || !h.KeyPolicy.HasWeeklyLimit(coreusage.APIKeyFromContext(ctx)) {
 		return nil
 	}
+	var accounts []*coreauth.Auth
+	if h.AuthManager != nil && len(providers) > 0 {
+		accounts = h.AuthManager.AccountsForModel(providers, model)
+	}
+	return h.billingModelsOn(accounts, model)
+}
+
+// billingModelsOn is what execution may run for model on the accounts, else
+// model, each without its thinking suffix.
+func (h *BaseAPIHandler) billingModelsOn(accounts []*coreauth.Auth, model string) []string {
 	var out []string
 	add := func(name string) {
 		if name = withoutThinkingSuffix(name); name != "" && !slices.Contains(out, name) {
 			out = append(out, name)
 		}
 	}
-	if h.AuthManager != nil && len(providers) > 0 {
-		for _, auth := range h.AuthManager.AccountsForModel(providers, model) {
-			for _, billed := range h.AuthManager.BillingModels(auth, model) {
-				add(billed)
-			}
+	for _, auth := range accounts {
+		for _, billed := range h.AuthManager.BillingModels(auth, model) {
+			add(billed)
 		}
 	}
 	if len(out) == 0 {
@@ -76,14 +114,17 @@ func (h *BaseAPIHandler) keySpendBillingModels(ctx context.Context, providers []
 // A tool the executor adds on its own is charged at the book's highest rates
 // when its model has no price.
 func (h *BaseAPIHandler) keySpendCallModels(ctx context.Context, providers []string, model string, rawJSON []byte) []string {
-	out := h.keySpendBillingModels(ctx, providers, model)
-	if len(out) == 0 || !slices.Contains(providers, "codex") || !hasImageGenerationTool(rawJSON) {
-		return out
+	return withImageToolModel(h.keySpendBillingModels(ctx, providers, model), slices.Contains(providers, "codex"), rawJSON)
+}
+
+func withImageToolModel(models []string, codex bool, rawJSON []byte) []string {
+	if len(models) == 0 || !codex || !hasImageGenerationTool(rawJSON) {
+		return models
 	}
-	if image := keyspend.CodexImageToolModel(rawJSON); image != "" && !slices.Contains(out, image) {
-		out = append(out, image)
+	if image := keyspend.CodexImageToolModel(rawJSON); image != "" && !slices.Contains(models, image) {
+		models = append(models, image)
 	}
-	return out
+	return models
 }
 
 func hasImageGenerationTool(body []byte) bool {
@@ -108,12 +149,12 @@ func withoutThinkingSuffix(model string) string {
 }
 
 // KeySpendUpstreamHeaders drops every account limit header family from the
-// upstream's headers when the calling key has a weekly limit, on every entry
+// upstream's headers of a capped request (keySpendCapped), on every entry
 // protocol: the key's own headers, which admission wrote, are its only
 // limits. Other headers pass. The execution paths call it on the headers they
 // return, and the error writers on msg.Addon.
 func (h *BaseAPIHandler) KeySpendUpstreamHeaders(ctx context.Context, src http.Header) http.Header {
-	if len(src) == 0 || h == nil || h.KeyPolicy == nil || ctx == nil || !h.KeyPolicy.HasWeeklyLimit(coreusage.APIKeyFromContext(ctx)) {
+	if len(src) == 0 || ctx == nil || !h.keySpendCapped(ginFrom(ctx), coreusage.APIKeyFromContext(ctx)) {
 		return src
 	}
 	return withoutLimitFamilies(src)
@@ -121,10 +162,10 @@ func (h *BaseAPIHandler) KeySpendUpstreamHeaders(ctx context.Context, src http.H
 
 // KeySpendErrorAddon is KeySpendUpstreamHeaders for an error writer's msg.Addon.
 func (h *BaseAPIHandler) KeySpendErrorAddon(c *gin.Context, addon http.Header) http.Header {
-	if c == nil || c.Request == nil {
+	if len(addon) == 0 || c == nil || c.Request == nil || !h.keySpendCapped(c, coreusage.APIKeyFromContext(c.Request.Context())) {
 		return addon
 	}
-	return h.KeySpendUpstreamHeaders(c.Request.Context(), addon)
+	return withoutLimitFamilies(addon)
 }
 
 func withoutLimitFamilies(src http.Header) http.Header {
@@ -138,38 +179,56 @@ func withoutLimitFamilies(src http.Header) http.Header {
 }
 
 // AdmitKeySpendTurn checks a Responses WebSocket turn that skips the
-// execution path, as a duplex follow-up does, against the key's weekly limit
-// with the turn's model, so a limit set while the socket is open applies to
-// its next turn. It returns the refusal to send instead of the turn.
-func (h *BaseAPIHandler) AdmitKeySpendTurn(ctx context.Context, model string, rawJSON []byte) *interfaces.ErrorMessage {
+// execution path, as a duplex follow-up does, against the key's weekly limit,
+// so a limit set while the socket is open applies to its next turn. It prices
+// what the socket's bound execution runs, whatever model the turn names: the
+// routed model of target on the bound account authID, as admission prices a
+// native call to them (on every account of target's providers while no
+// account is bound yet). It returns the refusal to send instead of the turn.
+func (h *BaseAPIHandler) AdmitKeySpendTurn(ctx context.Context, target ExecutionPoolTarget, authID string, rawJSON []byte) *interfaces.ErrorMessage {
 	if h == nil || h.KeyPolicy == nil {
 		return nil
 	}
-	if turnModel := strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "model").String()); turnModel != "" {
-		model = turnModel
+	apiKey := coreusage.APIKeyFromContext(ctx)
+	var models []string
+	if h.KeyPolicy.HasWeeklyLimit(apiKey) {
+		providers := target.Providers
+		var accounts []*coreauth.Auth
+		if h.AuthManager != nil {
+			if auth, ok := h.AuthManager.GetByID(authID); ok && auth != nil {
+				accounts, providers = []*coreauth.Auth{auth}, []string{auth.Provider}
+			} else if len(providers) > 0 {
+				accounts = h.AuthManager.AccountsForModel(providers, target.Model)
+			}
+		}
+		models = withImageToolModel(h.billingModelsOn(accounts, target.Model), slices.Contains(providers, "codex"), rawJSON)
 	}
-	providers := RegisteredModelProviders(model, withoutThinkingSuffix(model))
-	return h.KeyPolicy.AdmitSpend(coreusage.APIKeyFromContext(ctx), "openai-response", h.keySpendCallModels(ctx, providers, model, rawJSON))
+	return h.KeyPolicy.AdmitSpend(apiKey, "openai-response", models)
 }
 
-// KeySpendWebsocketPayloads gives a Responses WebSocket client of a key with
-// a weekly limit the key's codex.rate_limits event before each
-// response.created and drops the account's.
+// KeySpendWebsocketPayloads drops the account's codex.rate_limits events and
+// error-event limit headers on a capped Responses WebSocket
+// (keySpendCapped), and gives the client the key's codex.rate_limits event
+// before each response.created and the key's headers on error events, while
+// the key still has a limit to report.
 func (h *BaseAPIHandler) KeySpendWebsocketPayloads(c *gin.Context, payloads [][]byte) [][]byte {
-	if h == nil || h.KeyPolicy == nil || c == nil || c.Request == nil {
+	if c == nil || c.Request == nil {
 		return payloads
 	}
-	standings := h.KeyPolicy.SpendStandings(coreusage.APIKeyFromContext(c.Request.Context()))
-	if len(standings) == 0 {
+	apiKey := coreusage.APIKeyFromContext(c.Request.Context())
+	if !h.keySpendCapped(c, apiKey) {
 		return payloads
 	}
+	standings := h.KeyPolicy.SpendStandings(apiKey)
 	out := make([][]byte, 0, len(payloads)+1)
 	for _, payload := range payloads {
 		switch ojson.GetBytesNoCopy(payload, "type").String() {
 		case "codex.rate_limits":
 			continue
 		case "response.created":
-			out = append(out, keyspend.CodexRateLimitsEvent(standings))
+			if len(standings) > 0 {
+				out = append(out, keyspend.CodexRateLimitsEvent(standings))
+			}
 		case "error", "response.failed":
 			payload = withKeyLimitHeaders(payload, keyspend.Headers(keyspend.ClientCodex, standings))
 		}
@@ -209,16 +268,17 @@ func escapeJSONPath(name string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), ".", `\.`)
 }
 
-// KeySpendErrorMessage gives a Responses WebSocket error event of a key with a
-// weekly limit the key's Codex headers in place of the account's.
+// KeySpendErrorMessage gives a Responses WebSocket error event of a capped
+// socket (keySpendCapped) the key's Codex headers in place of the account's.
 func (h *BaseAPIHandler) KeySpendErrorMessage(c *gin.Context, errMsg *interfaces.ErrorMessage) *interfaces.ErrorMessage {
-	if h == nil || h.KeyPolicy == nil || c == nil || c.Request == nil || errMsg == nil {
+	if c == nil || c.Request == nil || errMsg == nil {
 		return errMsg
 	}
-	headers := h.KeyPolicy.SpendHeaders(coreusage.APIKeyFromContext(c.Request.Context()), "openai-response")
-	if headers == nil {
+	apiKey := coreusage.APIKeyFromContext(c.Request.Context())
+	if !h.keySpendCapped(c, apiKey) {
 		return errMsg
 	}
+	headers := h.KeyPolicy.SpendHeaders(apiKey, "openai-response")
 	addon := withoutLimitFamilies(errMsg.Addon)
 	for name, values := range headers {
 		addon[name] = values
