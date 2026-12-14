@@ -44,7 +44,9 @@ var (
 // threadsSQL returns the list and count statements of GET /v1/threads for
 // nKeys keys (0: every key). Their arguments are the keys, From and To (the
 // index range), From again (the thread starts in the range), then for the
-// list LIMIT and OFFSET.
+// list LIMIT and OFFSET. Codex subagent threads are left out: approval
+// reviews (subagent "guardian") and memory consolidation, which Codex starts
+// on its own; the subagent kind is only in the request headers.
 func threadsSQL(nKeys int) (list, count string) {
 	src := "calls INDEXED BY calls_ts WHERE ts >= ? AND ts < ?"
 	if nKeys > 0 {
@@ -54,7 +56,8 @@ func threadsSQL(nKeys int) (list, count string) {
 t AS (SELECT c.session_id, min(c.key_hash) AS key_hash, min(c.ts) AS first_ts, max(c.ts) AS last_ts,
   count(*) AS calls, group_concat(DISTINCT c.model) AS models, coalesce(sum(c.total_tokens), 0) AS total_tokens
   FROM s CROSS JOIN calls c INDEXED BY calls_session ON c.session_id = s.session_id
-  GROUP BY c.session_id HAVING count(*) > 1 AND min(c.ts) >= ?)
+  GROUP BY c.session_id HAVING count(*) > 1 AND min(c.ts) >= ?
+    AND count(CASE WHEN c.parent_session_id IS NOT NULL AND c.provider = 'codex' THEN 1 END) = 0)
 `
 	list = with + `SELECT session_id, key_hash, first_ts, last_ts, calls, models, total_tokens FROM t
 ORDER BY first_ts DESC, session_id LIMIT ? OFFSET ?`
