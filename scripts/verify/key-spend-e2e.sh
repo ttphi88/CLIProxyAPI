@@ -11,7 +11,8 @@
 #   - `codex exec --json` must exit non-zero with Codex's usage-limit message
 #     naming when to try again, after exactly one POST /v1/responses (Codex
 #     never retries usage_limit_reached).
-#   - `claude -p` must print a rate-limit error.
+#   - `claude -p` must exit non-zero and print the 429 with the key's
+#     weekly-limit message.
 # The mock upstream must receive nothing from either client. Both clients
 # reach nothing else: HOME, CODEX_HOME and CLAUDE_CONFIG_DIR are temporary,
 # the key is a fake one only this proxy knows, and their HTTP(S) proxy points
@@ -160,8 +161,9 @@ run_claude() {
     ANTHROPIC_API_KEY="$CLIENT_KEY" DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "${PROXY_ENV[@]}" \
     "$1" -p --model "$MODEL" "Say hello." >"$OUT/claude.out" 2>"$OUT/claude.stderr" </dev/null) || status=$?
   echo "claude exit code: $status; it printed: $(head -c 400 "$OUT/claude.out") $(head -c 400 "$OUT/claude.stderr")"
-  REASON="Claude Code did not print a rate-limit error (exit $status; see $OUT/claude.out and claude.stderr)"
-  grep -qiE 'rate.?limit|usage limit|weekly' "$OUT/claude.out" "$OUT/claude.stderr"
+  REASON="Claude Code did not print the 429 rate-limit error with the key's limit (exit $status; see $OUT/claude.out and claude.stderr)"
+  ((status != 0)) && cat "$OUT/claude.out" "$OUT/claude.stderr" | grep -qF '(429)' &&
+    cat "$OUT/claude.out" "$OUT/claude.stderr" | grep -qF 'reached its weekly usage limit'
 }
 
 # responses_posts: how many POST /v1/responses CPA has logged.
