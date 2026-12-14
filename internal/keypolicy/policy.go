@@ -8,13 +8,13 @@ package keypolicy
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
 
@@ -35,10 +35,10 @@ const maxNoteLength = 500
 // KeyHash is the lowercase hex SHA-256 of a client API key.
 type KeyHash string
 
-// HashKey returns the policy key for a client API key.
+// HashKey returns the policy key for a client API key: the spend meter's
+// hash, so policies and spend windows can't drift apart.
 func HashKey(apiKey string) KeyHash {
-	sum := sha256.Sum256([]byte(apiKey))
-	return KeyHash(hex.EncodeToString(sum[:]))
+	return KeyHash(keyspend.HashKey(apiKey))
 }
 
 func (h KeyHash) valid() bool {

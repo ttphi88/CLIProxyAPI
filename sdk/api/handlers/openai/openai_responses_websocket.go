@@ -571,6 +571,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	// Apply the policy before routing so plugin callbacks inherit it as well.
 	socketCtx, cancelSocket := context.WithCancelCause(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
 	defer cancelSocket(nil)
+	stopping, leaveSessions := h.trackWebsocketSession(cancelSocket) // fork: key spend: a graceful stop drains the socket
+	defer leaveSessions()                                            // fork: key spend
 	c.Request = c.Request.WithContext(socketCtx)
 	upgradeRequest := c.Request.Clone(socketCtx)
 	upgradeScope := ""
@@ -884,6 +886,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			idle.close(writer, passthroughSessionID, clientIP) // fork: idle close
 			return                                             // fork: idle close
+		case <-stopping: // fork: key spend: a graceful stop closes the socket between turns
+			_, _ = writer.closeWithCloseFrame(websocket.CloseGoingAway, "server stopping") // fork: key spend
+			return                                                                         // fork: key spend
 		}
 		if errReadMessage != nil && errors.Is(errReadMessage, context.Canceled) {
 			return
@@ -1254,6 +1259,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 							StatusCode: http.StatusUnauthorized,
 							Error:      errors.New("client credential changed during the websocket stream; reconnect"),
 						}
+					}
+					if errAuth == nil {
+						errAuth = h.keySpendTurn(boundPrincipal, modelName, turnPayload) // fork: key spend: a limit set while the socket is open applies to its next turn
 					}
 					if errAuth == nil {
 						return nil, nil

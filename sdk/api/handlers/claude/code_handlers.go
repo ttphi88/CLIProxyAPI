@@ -711,10 +711,10 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			}
 		}
 		if msg.Addon != nil {
-			writeHeaders(handlers.WithoutAccountLimitHeaders(c.Writer.Header(), msg.Addon), false) // fork: key spend
+			writeHeaders(h.KeySpendErrorAddon(c, msg.Addon), false) // fork: key spend
 		}
 		if msg.DirectResponse && len(msg.Headers) > 0 {
-			writeHeaders(handlers.WithoutAccountLimitHeaders(c.Writer.Header(), handlers.FilterUpstreamHeaders(msg.Headers)), true) // fork: key spend
+			writeHeaders(h.KeySpendErrorAddon(c, handlers.FilterUpstreamHeaders(msg.Headers)), true) // fork: key spend
 		}
 	}
 

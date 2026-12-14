@@ -64,10 +64,26 @@ func (s *Server) setupKeyPolicy() {
 	})
 }
 
-// stopKeyPolicy stops the quota readings and spend savers after their final
-// saves. It is safe to call more than once.
-func (s *Server) stopKeyPolicy() {
+// keySpendDrainUntil is when a stop starting now ends the Responses
+// WebSockets still running a turn: server.shutdown-timeout later, the budget
+// the HTTP requests get.
+func (s *Server) keySpendDrainUntil() time.Time {
+	budget := 0
+	if cfg := s.getConfig(); cfg != nil {
+		budget = cfg.ShutdownTimeoutSeconds
+	}
+	return time.Now().Add(time.Duration(budget) * time.Second)
+}
+
+// stopKeyPolicy first ends the Responses WebSockets, idle ones at once and
+// the others after their turn or at drainUntil, so the usage of their last
+// turns reaches the still attached meter; then it stops the quota readings
+// and spend savers after their final saves. It is safe to call more than once.
+func (s *Server) stopKeyPolicy(ctx context.Context, drainUntil time.Time) {
 	if s.stopKeyPolicyRun != nil {
+		if s.handlers != nil {
+			s.handlers.Websockets.Drain(ctx, drainUntil)
+		}
 		s.stopKeyPolicyRun()
 	}
 }
@@ -177,20 +193,30 @@ func (s *Server) registerKeyPolicyRoutes(group *gin.RouterGroup) {
 
 // registerKeySpendRoutes adds the calling key's own usage endpoints in
 // Claude's and Codex's shapes when key policies are on. A key without a
-// weekly limit gets null windows.
+// weekly limit gets null windows; a key with one whose spend CPA can't count
+// (no meter or no price book) gets the 503 its calls get.
 func (s *Server) registerKeySpendRoutes() {
 	enforcer := s.handlers.KeyPolicy
 	if enforcer == nil {
 		return
 	}
-	usage := func(shape func([]keyspend.Standing) []byte) gin.HandlerFunc {
+	usage := func(client keyspend.Client, shape func([]keyspend.Standing) []byte) gin.HandlerFunc {
 		return func(c *gin.Context) {
-			c.Data(http.StatusOK, "application/json", shape(enforcer.SpendStandings(coreusage.APIKeyFromContext(c.Request.Context()))))
+			apiKey := coreusage.APIKeyFromContext(c.Request.Context())
+			if enforcer.SpendUnavailable(apiKey) {
+				status, body, headers := keyspend.RefusalResponse(client, &keyspend.Refusal{Reason: keyspend.Unavailable})
+				for name, values := range headers {
+					c.Writer.Header()[name] = values
+				}
+				c.Data(status, "application/json", body)
+				return
+			}
+			c.Data(http.StatusOK, "application/json", shape(enforcer.SpendStandings(apiKey)))
 		}
 	}
 	auth := AuthMiddleware(s.accessManager)
-	s.engine.GET("/api/oauth/usage", auth, usage(keyspend.ClaudeUsage))
-	s.engine.GET("/backend-api/wham/usage", auth, usage(keyspend.CodexUsage))
+	s.engine.GET("/api/oauth/usage", auth, usage(keyspend.ClientClaude, keyspend.ClaudeUsage))
+	s.engine.GET("/backend-api/wham/usage", auth, usage(keyspend.ClientCodex, keyspend.CodexUsage))
 }
 
 func registryModelIDs() []string {

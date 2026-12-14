@@ -86,7 +86,7 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	if errMsg != nil {
 		return nil, nil, errMsg
 	}
-	if errMsg = h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, providers, normalizedModel, rawJSON)); errMsg != nil { // fork: key spend
+	if errMsg = h.admitKeySpend(ctx, entryProtocol, h.keySpendCallModels(ctx, providers, normalizedModel, rawJSON)); errMsg != nil { // fork: key spend
 		return nil, nil, errMsg
 	}
 	reqMeta := requestExecutionMetadata(ctx)
@@ -165,6 +165,7 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	responseHeaders := downstreamHeadersFromExecutor(rawResponseHeaders, passthroughHeaders)
 	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindExecution, lifecycle.requestID(), responseProtocol, normalizedModel, originalRequestedModel, executedOpts, rawResponseHeaders, responseHeaders, executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
+	responseHeaders = h.KeySpendUpstreamHeaders(ctx, responseHeaders) // fork: key spend
 	return body, responseHeaders, nil
 }
 
@@ -192,7 +193,7 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		return nil, nil, errMsg
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(handlerType, providers)
-	if errMsg = h.admitKeySpend(ctx, handlerType, h.keySpendBillingModels(ctx, providers, normalizedModel, rawJSON)); errMsg != nil { // fork: key spend
+	if errMsg = h.admitKeySpend(ctx, handlerType, h.keySpendBillingModels(ctx, providers, normalizedModel)); errMsg != nil { // fork: key spend
 		return nil, nil, errMsg
 	}
 	reqMeta := requestExecutionMetadata(ctx)
@@ -266,11 +267,12 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	responseHeaders := downstreamHeadersFromExecutor(rawResponseHeaders, passthroughHeaders)
 	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindCountTokens, lifecycle.requestID(), handlerType, normalizedModel, originalRequestedModel, executedOpts, rawResponseHeaders, responseHeaders, executedOpts.OriginalRequest, executedReq.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
+	responseHeaders = h.KeySpendUpstreamHeaders(ctx, responseHeaders) // fork: key spend
 	return body, responseHeaders, nil
 }
 
 func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
-	if errMsg := h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, nil, modelName, rawJSON)); errMsg != nil { // fork: key spend
+	if errMsg := h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, nil, modelName)); errMsg != nil { // fork: key spend
 		return nil, nil, errMsg
 	}
 	grant := execOptions.homeLocalExecutor
@@ -341,11 +343,12 @@ func (h *BaseAPIHandler) executeWithPluginExecutor(ctx context.Context, entryPro
 	responseHeaders := downstreamHeadersFromExecutor(rawResponseHeaders, passthroughHeaders)
 	body, responseHeaders := h.applyResponseInterceptors(execCtx, pluginapi.ResponseInterceptKindExecution, lifecycle.requestID(), responseProtocol, modelName, originalRequestedModel, opts, rawResponseHeaders, responseHeaders, opts.OriginalRequest, req.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
+	responseHeaders = h.KeySpendUpstreamHeaders(ctx, responseHeaders) // fork: key spend
 	return body, responseHeaders, nil
 }
 
 func (h *BaseAPIHandler) countWithPluginExecutor(ctx context.Context, handlerType, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
-	if errMsg := h.admitKeySpend(ctx, handlerType, h.keySpendBillingModels(ctx, nil, modelName, rawJSON)); errMsg != nil { // fork: key spend
+	if errMsg := h.admitKeySpend(ctx, handlerType, h.keySpendBillingModels(ctx, nil, modelName)); errMsg != nil { // fork: key spend
 		return nil, nil, errMsg
 	}
 	grant := execOptions.homeLocalExecutor
@@ -384,6 +387,7 @@ func (h *BaseAPIHandler) countWithPluginExecutor(ctx context.Context, handlerTyp
 	responseHeaders := downstreamHeadersFromExecutor(rawResponseHeaders, passthroughHeaders)
 	body, responseHeaders := h.applyResponseInterceptors(ctx, pluginapi.ResponseInterceptKindCountTokens, lifecycle.requestID(), handlerType, modelName, originalRequestedModel, opts, rawResponseHeaders, responseHeaders, opts.OriginalRequest, req.Payload, resp.Payload, http.StatusOK, execOptions.SkipInterceptorPluginID, passthroughHeaders)
 	lifecycle.complete(pluginapi.RequestCompletionSucceeded, http.StatusOK, nil)
+	responseHeaders = h.KeySpendUpstreamHeaders(ctx, responseHeaders) // fork: key spend
 	return body, responseHeaders, nil
 }
 

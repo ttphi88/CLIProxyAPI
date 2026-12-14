@@ -112,7 +112,6 @@ func WriteUpstreamHeaders(dst http.Header, src http.Header) {
 	if src == nil {
 		return
 	}
-	src = WithoutAccountLimitHeaders(dst, src) // fork: key spend
 	for key, values := range src {
 		// Don't overwrite headers already set by CPA handlers
 		if dst.Get(key) != "" {
