@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -652,6 +653,8 @@ type Manager struct {
 	pluginsMu sync.RWMutex
 	plugins   []Plugin
 	named     map[string]int
+
+	accounting atomic.Pointer[accountingHolder] // fork: key spend, called inline by Publish
 }
 
 // NewManager constructs a manager with a buffered queue.
@@ -783,6 +786,7 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		}
 	}
 	ctx = WithCapturedIdentity(ctx, record.APIKey, record.AccessProvider, record.IsNativeKey)
+	m.accountUsage(ctx, record) // fork: key spend
 	if record.Detail.Measurements != nil {
 		record.Detail.Measurements = MeasurementsPtr(record.Detail.MeasurementSlice())
 	}
