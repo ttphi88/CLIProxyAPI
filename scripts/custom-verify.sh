@@ -799,7 +799,8 @@ EOF
 # Weekly spend limits: a proxy with CPA_KEY_POLICY_FILE and passthrough-headers
 # on. Mock account ksa (Codex) serves kp-model-x, -y and -z, priced as their
 # upstream names kp-upstream-x (yes), -y (no) and -z (no, though the alias
-# kp-model-z is); Claude accounts ksc1 and ksc2 serve kp-claude. Every mock
+# kp-model-z is); Claude accounts ksc1 to ksc4 serve kp-claude, one account
+# per upstream 429, because each cools down after it. Every mock
 # call reports 12 input and 7 output tokens: $0.026 at $1000/M in, $2000/M out.
 smoke_keyspend() {
   KS_BIN=$1 KS_DIR=$2 MOCK=$3
@@ -851,6 +852,22 @@ api-keys:
       models:
         - name: kp-claude
           alias: kp-claude
+    - name: verify-ks-c3
+      prefix: ksc3
+      base-url: "http://127.0.0.1:$MOCK/ksc3"
+      keys:
+        - api-key: "$UPSTREAM_KEY-ksc3"
+      models:
+        - name: kp-claude
+          alias: kp-claude
+    - name: verify-ks-c4
+      prefix: ksc4
+      base-url: "http://127.0.0.1:$MOCK/ksc4"
+      keys:
+        - api-key: "$UPSTREAM_KEY-ksc4"
+      models:
+        - name: kp-claude
+          alias: kp-claude
 EOF
   printf '%s\n' '{"schema":1,"keys":{}}' >"$KS_DIR/key-policies.json"
   if ! { ks_start && test "$(ks_call ready "$KS_OWNER" GET /v1/models)" = 200; }; then
@@ -876,8 +893,10 @@ EOF
   expect "spend: a capped key's Claude call carries anthropic-ratelimit-unified-7d-* with the key's 0.26 and its window's reset" ks_claude_headers
   expect "spend: over the Responses WebSocket a capped key gets the key's codex.rate_limits event (52%, secondary) and not the account's" ks_ws_event
   expect "spend: passthrough on, a key without a limit sees the account's x-codex-primary-* headers" ks_owner_account_headers
-  expect "spend: passthrough on, on an upstream 429 a key without a limit sees the account's anthropic-ratelimit-unified-5h-*, and a capped key only its own values" \
+  expect "spend: passthrough on, on an upstream 429 to /v1/messages a key without a limit sees the account's anthropic-ratelimit-unified-5h-*, and a capped key only its own values" \
     ks_upstream_refusal
+  expect "spend: passthrough on, on an upstream 429 to /v1/responses a key without a limit sees the account's anthropic-ratelimit-unified-*, and a capped key only its own x-codex-secondary-*" \
+    ks_upstream_refusal_responses
   expect "spend: a capped key's next /v1/responses call carries x-codex-secondary-used-percent 78 and reaches the limit" ks_codex_headers r2 78
 
   local before after
@@ -897,13 +916,20 @@ EOF
   KS_WINDOW='' KS_RESETS='' KS_SPENT=''
   ks_window_of "$cap" >/dev/null
   expect "spend: rotating the capped key moves its open window: the new key reports the same spend and reset time" ks_rotation "$cap" "$cap_new"
+  # A call right before the stop: only the final save in Stop keeps it.
+  local cap2 spent2
+  cap2=$(sha256_hex "$KS_CAP2")
+  ks_responses pre-stop "$KS_CAP2" kp-model-x >/dev/null
+  ks_usage_is "$cap2" >/dev/null
+  spent2=$(ks_j usage "keys.$cap2.weekly")
   ks_stop
   if ! ks_start; then
     echo "FAIL smoke: spend proxy restarts after SIGTERM (see $SHOW/run/ks/cpa.log)"
     failures=$((failures + 1))
     return
   fi
-  expect "spend: after a graceful stop and restart, the key's window, spend and reset time are unchanged" ks_same_window "$cap_new"
+  expect "spend: after a graceful stop and restart, the key's window, spend and reset time are unchanged, including a call made just before the stop" \
+    ks_restarted "$cap_new" "$cap2" "$spent2"
   expect "spend: a reset with the current expected_window_id answers 204, its retry after a new call opened a new window answers 204 and keeps that window's spend, and a stale ID answers 409" \
     ks_reset "$cap_new"
 
@@ -1114,6 +1140,21 @@ ks_upstream_refusal() {
   if grep -qi '^anthropic-ratelimit-unified-5h' "$OUT/ks-lim-cap.headers"; then echo "the account's 5h headers reached a capped key"; return 1; fi
 }
 
+# ks_upstream_refusal_responses: the same through the OpenAI Responses error
+# writer; the owner key goes to ksc4, the capped key to ksc3.
+ks_upstream_refusal_responses() {
+  local code reset
+  code=$(ks_responses lim-owner-r "$KS_OWNER" ksc4/kp-claude verify-limit)
+  echo "owner: $code"; grep -i 'ratelimit\|x-codex' "$OUT/ks-lim-owner-r.headers"
+  [[ $code == 429 && $(ks_header lim-owner-r Anthropic-Ratelimit-Unified-5h-Utilization) == 1.0 ]] || return 1
+  code=$(ks_responses lim-cap-r "$KS_CAP" ksc3/kp-claude verify-limit)
+  reset=$(ks_reset_at)
+  echo "capped: $code"; grep -i 'ratelimit\|x-codex' "$OUT/ks-lim-cap-r.headers"
+  [[ $code == 429 ]] && grep -q 'mock account limit' "$OUT/ks-lim-cap-r.out" &&
+    [[ $(ks_header lim-cap-r X-Codex-Secondary-Used-Percent) == 78 && $(ks_header lim-cap-r X-Codex-Secondary-Reset-At) == "$reset" ]] || return 1
+  if grep -qi '^anthropic-ratelimit' "$OUT/ks-lim-cap-r.headers"; then echo "the account's headers reached a capped key"; return 1; fi
+}
+
 # ks_retry_after_ok <name> <unix reset>: Retry-After points at the reset (within 30 s).
 ks_retry_after_ok() {
   local ra want
@@ -1207,6 +1248,13 @@ ks_rotation() {
   [[ $code == 200 ]] || return 1
   ks_same_window "$2" || return 1
   if [[ $(ks_j usage "keys.$1") != "" ]]; then echo "the old key still has a window"; return 1; fi
+}
+
+# ks_restarted <rotated hash> <cap2 hash> <cap2 window before the stop>
+ks_restarted() {
+  ks_same_window "$1" || return 1
+  echo "KS_CAP2's window: $(ks_j usage "keys.$2.weekly"), want $3 (spent 0.052)"
+  [[ $(ks_j usage "keys.$2.weekly") == "$3" && $(ks_j usage "keys.$2.weekly.spent_usd") == 0.052 ]]
 }
 
 # ks_same_window <hash>: the key's window is KS_WINDOW with KS_RESETS and KS_SPENT.
