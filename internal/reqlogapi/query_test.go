@@ -120,6 +120,7 @@ func TestQueryTimeout(t *testing.T) {
 	defer cancel()
 	req := httptest.NewRequest(http.MethodPost, "/v1/query",
 		strings.NewReader("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n")).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+testKey)
 	w := httptest.NewRecorder()
 	start := time.Now()
 	h.ServeHTTP(w, req)
@@ -179,6 +180,7 @@ func TestPercentileInSQL(t *testing.T) {
 func query(t *testing.T, h http.Handler, format, statement string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/query?format="+format, strings.NewReader(statement))
+	req.Header.Set("Authorization", "Bearer "+testKey)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
@@ -417,7 +419,7 @@ func newFixtureServer(t *testing.T) (*Server, string) {
 		t.Fatal(err)
 	}
 	srv, err := New(Config{BaseURL: "http://reqlog.test", RequestLogPath: filepath.Join(dir, fixture.RequestLogFile),
-		UsagePath: filepath.Join(dir, fixture.UsageFile)})
+		UsagePath: filepath.Join(dir, fixture.UsageFile), KeysPath: writeTestKeys(t, dir)})
 	if err != nil {
 		t.Fatal(err)
 	}

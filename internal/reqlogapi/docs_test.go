@@ -146,13 +146,17 @@ func TestDocsEndpointsExist(t *testing.T) {
 	}
 }
 
-// ConfigFromEnv refuses to start while REQLOG_API_KEY_FILE is set: the API no
-// longer checks a key, and a deployment that relied on one must notice.
-func TestConfigRefusesKeyFile(t *testing.T) {
+// ConfigFromEnv needs REQLOG_API_KEYS_FILE, and refuses to start while the
+// old REQLOG_API_KEY_FILE (CPA's management key) is set.
+func TestConfigKeys(t *testing.T) {
 	t.Setenv("REQLOG_API_REQUEST_LOG", "requests.sqlite")
 	t.Setenv("REQLOG_API_USAGE_DB", "usage.sqlite")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "REQLOG_API_KEYS_FILE") {
+		t.Fatalf("without REQLOG_API_KEYS_FILE: %v, want an error naming it", err)
+	}
+	t.Setenv("REQLOG_API_KEYS_FILE", "/run/reqlog-api-keys")
 	if _, err := ConfigFromEnv(); err != nil {
-		t.Fatalf("without REQLOG_API_KEY_FILE: %v", err)
+		t.Fatalf("with REQLOG_API_KEYS_FILE: %v", err)
 	}
 	t.Setenv("REQLOG_API_KEY_FILE", "/run/secrets/key")
 	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), "REQLOG_API_KEY_FILE") {

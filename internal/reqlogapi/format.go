@@ -153,8 +153,11 @@ func partItems(key string, read func(ojson.Result) []Item) func(string, []byte) 
 }
 
 func textKind(role string) ItemKind {
-	if role == "assistant" {
+	switch role {
+	case "assistant":
 		return ItemAssistantText
+	case "system", "developer":
+		return ItemContext
 	}
 	return ItemUserText
 }

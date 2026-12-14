@@ -127,7 +127,7 @@ func (s *Server) turnContent(ctx context.Context, f format, row RowID, prev, cur
 		return nil, nil, err
 	}
 	output = append(output, out...)
-	return cutItems(newInput, itemChars), cutItems(output, itemChars), nil
+	return cutItems(markContext(newInput), itemChars), cutItems(output, itemChars), nil
 }
 
 func cutItems(items []Item, n int) []Item {
@@ -147,9 +147,18 @@ type threadCall struct {
 	row  RowID
 }
 
+// threadCallsSQL reads a thread's calls through calls_session.
+const threadCallsSQL = `SELECT id, ts, request_id, model, latency_ms, ttft_ms, input_tokens, output_tokens,
+	failed, fail_status FROM calls INDEXED BY calls_session WHERE session_id = ? ORDER BY ts, id`
+
+// rowMetasSQL reads n request rows by request_id through requests_request_id.
+func rowMetasSQL(n int) string {
+	return `SELECT id, request_id, method, url, status, ts FROM requests INDEXED BY requests_request_id
+		WHERE request_id IN (?` + strings.Repeat(",?", n-1) + `)`
+}
+
 func (s *Server) threadCalls(ctx context.Context, session SessionID) ([]threadCall, error) {
-	rows, err := s.store.DB().QueryContext(ctx, `SELECT id, ts, request_id, model, latency_ms, ttft_ms, input_tokens, output_tokens,
-		failed, fail_status FROM calls WHERE session_id = ? ORDER BY ts, id`, string(session))
+	rows, err := s.store.DB().QueryContext(ctx, threadCallsSQL, string(session))
 	if err != nil {
 		return nil, err
 	}
@@ -192,8 +201,7 @@ func (s *Server) rowMetas(ctx context.Context, calls []threadCall) ([]rowMeta, e
 	if len(args) == 0 {
 		return nil, nil
 	}
-	rows, err := s.store.DB().QueryContext(ctx, `SELECT id, request_id, method, url, status, ts FROM requests
-		WHERE request_id IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...)
+	rows, err := s.store.DB().QueryContext(ctx, rowMetasSQL(len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
