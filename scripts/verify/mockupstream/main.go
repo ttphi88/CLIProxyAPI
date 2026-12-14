@@ -8,6 +8,12 @@
 // account's responses carry Codex weekly quota headers; GET /_mock/requests
 // returns how many upstream requests the mock has received.
 //
+// A POST to .../messages is a Claude account: a body containing "verify-limit"
+// gets 429 rate_limit_error with the account's anthropic-ratelimit-unified-*
+// headers (5h and 7d, rejected), anything else a short Claude message. When an
+// account has quota set, its Responses streams start with that account's
+// codex.rate_limits event, as the Codex backend's do.
+//
 // A body containing "verify-slow" is answered after 4 s. A body containing
 // "verify-codex-shell" plays one Codex tool turn: without a function_call_output
 // the answer calls the request's shell tool to run "sleep 5"; with one it ends
@@ -87,6 +93,10 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"error":{"message":"mock upstream rejected the request","type":"invalid_request_error"}}`)
 		return
 	}
+	if strings.HasSuffix(r.URL.Path, "/messages") {
+		claudeMessage(w, body)
+		return
+	}
 	if !strings.HasSuffix(r.URL.Path, "/responses") {
 		http.NotFound(w, r)
 		return
@@ -116,13 +126,16 @@ func handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			log.Printf("verify-codex-shell: calling %s", call["name"])
-			streamItem(w, req.Model, call)
+			streamItem(w, req.Model, nil, call)
 			return
 		}
 		log.Printf("verify-codex-shell: got the tool output, ending the turn")
 		text = codexDone
 	}
-	streamItem(w, req.Model, map[string]any{"id": "msg_verify", "type": "message", "role": "assistant", "status": "completed",
+	mu.Lock()
+	limits := rateLimitsEvent(quota[account(r.URL.Path)])
+	mu.Unlock()
+	streamItem(w, req.Model, limits, map[string]any{"id": "msg_verify", "type": "message", "role": "assistant", "status": "completed",
 		"content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}}})
 }
 
@@ -144,14 +157,19 @@ func shellCall(tools []string) (map[string]any, bool) {
 	return nil, false
 }
 
-// streamItem streams a completed response whose only output is item; a
-// message item also gets its added and text delta events.
-func streamItem(w http.ResponseWriter, model string, item map[string]any) {
+// streamItem streams a completed response whose only output is item, after
+// the account's codex.rate_limits event when it has one; a message item also
+// gets its added and text delta events.
+func streamItem(w http.ResponseWriter, model string, limits map[string]any, item map[string]any) {
 	base := map[string]any{"id": "resp_verify", "object": "response", "model": model, "status": "in_progress", "output": []any{}}
 	done := map[string]any{"id": "resp_verify", "object": "response", "model": model, "status": "completed",
 		"output": []any{item}, "usage": map[string]any{"input_tokens": 12, "output_tokens": 7, "total_tokens": 19}}
 
-	events := []map[string]any{{"type": "response.created", "response": base}}
+	var events []map[string]any
+	if limits != nil {
+		events = append(events, limits)
+	}
+	events = append(events, map[string]any{"type": "response.created", "response": base})
 	if item["type"] == "message" {
 		text := item["content"].([]any)[0].(map[string]any)["text"]
 		events = append(events,
@@ -167,6 +185,48 @@ func streamItem(w http.ResponseWriter, model string, item map[string]any) {
 		data, _ := json.Marshal(ev)
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], data)
 	}
+}
+
+// rateLimitsEvent is the codex.rate_limits event for an account's quota
+// headers, nil when the account has none.
+func rateLimitsEvent(h http.Header) map[string]any {
+	if h == nil {
+		return nil
+	}
+	var used float64
+	var reset int64
+	fmt.Sscan(h.Get("X-Codex-Primary-Used-Percent"), &used)
+	fmt.Sscan(h.Get("X-Codex-Primary-Reset-At"), &reset)
+	return map[string]any{"type": "codex.rate_limits", "plan_type": "pro", "rate_limits": map[string]any{
+		"allowed": true, "limit_reached": false,
+		"primary":   map[string]any{"used_percent": used, "window_minutes": 10080, "reset_at": reset},
+		"secondary": nil,
+	}}
+}
+
+// claudeMessage answers a Claude account's /v1/messages.
+func claudeMessage(w http.ResponseWriter, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	if bytes.Contains(body, []byte("verify-limit")) {
+		reset := fmt.Sprint(time.Now().Add(time.Hour).Unix())
+		for name, value := range map[string]string{
+			"Anthropic-Ratelimit-Unified-Status":               "rejected",
+			"Anthropic-Ratelimit-Unified-5h-Utilization":       "1.0",
+			"Anthropic-Ratelimit-Unified-5h-Reset":             reset,
+			"Anthropic-Ratelimit-Unified-5h-Status":            "rejected",
+			"Anthropic-Ratelimit-Unified-7d-Utilization":       "0.97",
+			"Anthropic-Ratelimit-Unified-7d-Reset":             reset,
+			"Anthropic-Ratelimit-Unified-7d-Status":            "allowed_warning",
+			"Anthropic-Ratelimit-Unified-Representative-Claim": "five_hour",
+			"Anthropic-Ratelimit-Unified-Reset":                reset,
+		} {
+			w.Header().Set(name, value)
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"mock account limit"}}`)
+		return
+	}
+	io.WriteString(w, `{"id":"msg_verify","type":"message","role":"assistant","model":"mock","content":[{"type":"text","text":"`+reply+`"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":12,"output_tokens":7}}`)
 }
 
 // account is the first path segment, or "default" for paths that start at /v1.
