@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -37,6 +38,8 @@ var modelRoutes = map[string]bool{
 	"/backend-api/codex/responses/compact": true,
 	"/v1beta/models":                       true,
 	"/v1beta/models/*action":               true,
+	"/api/oauth/usage":                     true, // the key's own weekly usage
+	"/backend-api/wham/usage":              true,
 }
 
 // AccountLister returns the enabled accounts of the providers that serve model.
@@ -46,6 +49,7 @@ type AccountLister func(providers []string, model string) []*coreauth.Auth
 type Enforcer struct {
 	store    *Store
 	readings *Readings
+	meter    *keyspend.Meter // weekly spend; set by WithMeter
 	now      func() time.Time
 }
 

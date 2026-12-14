@@ -150,8 +150,11 @@ func requireEnd(decoder *json.Decoder) error {
 }
 
 func (d Document) validate() error {
-	if d.Schema != SchemaVersion {
-		return fmt.Errorf("schema is %d, this CPA understands %d", d.Schema, SchemaVersion)
+	if d.Schema < 1 || d.Schema > SchemaVersion {
+		return fmt.Errorf("schema is %d, this CPA understands 1 to %d", d.Schema, SchemaVersion)
+	}
+	if d.Schema < storedSchema(d) {
+		return errors.New("weekly_limit needs schema 2; a schema 1 document can't set it")
 	}
 	if d.Default != nil {
 		if err := d.Default.Validate(); err != nil {
@@ -210,6 +213,10 @@ func (d Document) clone() Document {
 func (e Entry) clone() Entry {
 	e.Models.Allow = append([]string(nil), e.Models.Allow...)
 	e.Reserves = append([]Reserve(nil), e.Reserves...)
+	if e.WeeklyLimit != nil {
+		limit := *e.WeeklyLimit
+		e.WeeklyLimit = &limit
+	}
 	return e
 }
 
@@ -305,6 +312,7 @@ func (s *Store) Replace(doc Document) error {
 // is fsynced, so a crash leaves the old file or the new one. The previous bytes
 // are kept in <file>.prev for manual recovery.
 func (s *Store) writeLocked(doc Document) error {
+	doc.Schema = storedSchema(doc)
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode key policies: %w", err)
