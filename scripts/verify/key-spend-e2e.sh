@@ -10,7 +10,8 @@
 # over it. Then each client runs once with that key:
 #   - `codex exec --json` must exit non-zero with Codex's usage-limit message
 #     naming when to try again, after exactly one POST /v1/responses (Codex
-#     never retries usage_limit_reached).
+#     never retries usage_limit_reached). Each client is killed after 120 s,
+#     which fails the run: a client that retries the refusal never finishes.
 #   - `claude -p` must exit non-zero and print the 429 with the key's
 #     weekly-limit message.
 # The mock upstream must receive nothing from either client. Both clients
@@ -27,6 +28,7 @@ OWNER_KEY=verify-e2e-owner-key # no policy; an empty key list would leave access
 UPSTREAM_KEY=verify-upstream-key
 MGMT_KEY=verify-management-key
 MODEL=gpt-5.5
+CLIENT_LIMIT=120 # seconds each client may run; both finish in seconds unless they retry
 PROXY_ENV=(HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost
   http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 no_proxy=127.0.0.1,localhost)
 pids=()
@@ -141,7 +143,7 @@ env_key = "CPA_VERIFY_CODEX_KEY"
 EOF
   local before after status=0
   before=$(responses_posts)
-  (cd "$OUT/work" && env HOME="$OUT/home" CODEX_HOME="$OUT/codex-home" CPA_VERIFY_CODEX_KEY="$CLIENT_KEY" "${PROXY_ENV[@]}" \
+  (cd "$OUT/work" && limited env HOME="$OUT/home" CODEX_HOME="$OUT/codex-home" CPA_VERIFY_CODEX_KEY="$CLIENT_KEY" "${PROXY_ENV[@]}" \
     "$1" exec --json --ephemeral --skip-git-repo-check -s read-only "Say hello." >"$OUT/codex.jsonl" 2>"$OUT/codex.stderr" </dev/null) || status=$?
   after=$(responses_posts)
   echo "codex exit code: $status; POST /v1/responses during the run: $((after - before))"
@@ -157,13 +159,26 @@ EOF
 # run_claude <claude>: one `claude -p` prompt with the capped key.
 run_claude() {
   local status=0
-  (cd "$OUT/work" && env HOME="$OUT/home" CLAUDE_CONFIG_DIR="$OUT/claude-config" ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT" \
+  (cd "$OUT/work" && limited env HOME="$OUT/home" CLAUDE_CONFIG_DIR="$OUT/claude-config" ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT" \
     ANTHROPIC_API_KEY="$CLIENT_KEY" DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "${PROXY_ENV[@]}" \
     "$1" -p --model "$MODEL" "Say hello." >"$OUT/claude.out" 2>"$OUT/claude.stderr" </dev/null) || status=$?
   echo "claude exit code: $status; it printed: $(head -c 400 "$OUT/claude.out") $(head -c 400 "$OUT/claude.stderr")"
   REASON="Claude Code did not print the 429 rate-limit error with the key's limit (exit $status; see $OUT/claude.out and claude.stderr)"
   ((status != 0)) && cat "$OUT/claude.out" "$OUT/claude.stderr" | grep -qF '(429)' &&
     cat "$OUT/claude.out" "$OUT/claude.stderr" | grep -qF 'reached its weekly usage limit'
+}
+
+# limited <command...>: run the command, killed after CLIENT_LIMIT seconds,
+# so a client that keeps retrying ends as a failure instead of a hang.
+limited() {
+  "$@" &
+  local pid=$! status=0
+  (sleep "$CLIENT_LIMIT" && kill "$pid" 2>/dev/null && echo "killed after ${CLIENT_LIMIT}s: $*" >>"$OUT/limited.log") &
+  local dog=$!
+  wait "$pid" || status=$?
+  kill "$dog" 2>/dev/null || true
+  wait "$dog" 2>/dev/null || true
+  return "$status"
 }
 
 # responses_posts: how many POST /v1/responses CPA has logged.
