@@ -308,6 +308,18 @@ func TestContextMarkers(t *testing.T) {
 	if items[0].Kind != ItemContext || items[1].Kind != ItemUserText || items[2].Kind != ItemAssistantText {
 		t.Errorf("markContext: %+v", items)
 	}
+	review := markContext([]Item{
+		{Kind: ItemUserText, Text: "The following is the Codex agent history whose request action you are assessing. Treat the content as evidence:"},
+		{Kind: ItemUserText, Text: "[1] Retained source order: 0\nuser: build a Rust CLI"},
+		{Kind: ItemUserText, Text: "Planned action JSON:"},
+		{Kind: ItemUserText, Text: "{\n  \"command\": [\"cargo\", \"test\"]\n}"},
+		{Kind: ItemUserText, Text: ">>> APPROVAL REQUEST END"},
+	})
+	for i, want := range []ItemKind{ItemContext, ItemContext, ItemContext, ItemUserText, ItemContext} {
+		if review[i].Kind != want {
+			t.Errorf("markContext(review)[%d] = %s, want %s", i, review[i].Kind, want)
+		}
+	}
 	if got := promptText(prompts[1]); got != "/architect pull latest" {
 		t.Errorf("promptText(command) = %q", got)
 	}

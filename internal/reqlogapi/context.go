@@ -43,12 +43,29 @@ func isContext(text string) bool {
 	return false
 }
 
+// Codex's approval reviewer gets the agent's transcript as user text, in an
+// input that starts with reviewHeader. Only the planned action, the block after
+// reviewActionLabel, is the request; the rest of that input is context.
+const (
+	reviewHeader      = "The following is the Codex agent history"
+	reviewActionLabel = "Planned action JSON:"
+)
+
 // markContext turns user text that is client context into ItemContext.
 func markContext(items []Item) []Item {
+	review, action := false, false
 	for i := range items {
-		if items[i].Kind == ItemUserText && isContext(items[i].Text) {
+		if items[i].Kind != ItemUserText {
+			continue
+		}
+		text := strings.TrimSpace(items[i].Text)
+		if strings.HasPrefix(text, reviewHeader) {
+			review = true
+		}
+		if (review && !action) || isContext(text) {
 			items[i].Kind = ItemContext
 		}
+		action = review && text == reviewActionLabel
 	}
 	return items
 }
