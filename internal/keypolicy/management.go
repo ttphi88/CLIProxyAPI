@@ -162,6 +162,9 @@ func (a *ManagementAPI) putPolicy(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "invalid_policy", err.Error())
 		return
 	}
+	if a.refuseLimitWithoutPrices(c, id, *body.Policy) {
+		return
+	}
 	var entry Entry
 	var err error
 	if id.IsDefault {
@@ -264,6 +267,9 @@ func (a *ManagementAPI) createKey(c *gin.Context) {
 		}
 	}
 	hash := HashKey(key)
+	if body.Policy != nil && a.refuseLimitWithoutPrices(c, PolicyID{Hash: hash}, *body.Policy) {
+		return
+	}
 	var entry *Entry
 	keys, err := a.Keys.ChangeAPIKeys(c.Request.Context(), func(keys []string) ([]string, error) {
 		if listsKey(keys, key) {

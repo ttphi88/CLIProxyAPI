@@ -17,6 +17,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
-	_ "github.com/mattn/go-sqlite3" // SQLite driver; needs CGO
+	sqlite3 "github.com/mattn/go-sqlite3" // SQLite driver; needs CGO
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
@@ -45,6 +46,14 @@ func (k Kind) Length() time.Duration { return lengths[k] }
 // Micros is millionths of a US dollar. USD per 1M tokens equals micro-USD per token.
 type Micros int64
 
+// plus adds a non-negative amount and stops at the largest Micros instead of wrapping.
+func (m Micros) plus(n Micros) Micros {
+	if n > math.MaxInt64-m {
+		return math.MaxInt64
+	}
+	return m + n
+}
+
 // MicrosFromUSD converts dollars to micro-dollars, rounded to the nearest one.
 func MicrosFromUSD(usd float64) Micros { return Micros(math.Round(usd * 1e6)) }
 
@@ -55,11 +64,19 @@ func (m Micros) USD() float64 { return float64(m) / 1e6 }
 type WindowID string
 
 // Window is one key's spend in one kind. A zero ID is a closed window.
+// Floor is the end of the window this one replaced: a call requested before
+// it belongs to that expired week and isn't charged. Unpriced lists the
+// models the window charged at the book's highest rates.
 type Window struct {
 	ID        WindowID
 	StartedAt time.Time
 	Spent     Micros
+	Floor     time.Time
+	Unpriced  []string
 }
+
+// maxUnpriced bounds a window's list of unpriced model names.
+const maxUnpriced = 32
 
 // Receipt is the last reset of a key's window kind, kept durable so a retried
 // reset with a lost reply succeeds without clearing a newer window.
@@ -145,19 +162,103 @@ type PriceBookDoc struct {
 
 const maxVersionLength = 128
 
+// maxRate bounds a rate, in USD per million tokens, so a call's cost stays far
+// from the int64 limit.
+const maxRate = 1_000_000
+
+// The wire forms of the book's rates: pointers, so a missing rate object or
+// field is an error instead of a zero price.
+type wireRates struct {
+	Input      *float64 `json:"input"`
+	Output     *float64 `json:"output"`
+	CacheRead  *float64 `json:"cache_read"`
+	CacheWrite *float64 `json:"cache_write"`
+}
+
+type wireTier struct {
+	AboveInputTokens int64      `json:"above_input_tokens"`
+	Rates            *wireRates `json:"usd_per_1m"`
+}
+
+type wireTariff struct {
+	Rates        *wireRates `json:"usd_per_1m"`
+	ContextTiers []wireTier `json:"context_tiers"`
+}
+
+type wireModel struct {
+	wireTariff
+	ServiceTiers map[string]wireTariff `json:"service_tiers"`
+}
+
+type wireBook struct {
+	Version string               `json:"version"`
+	Models  map[string]wireModel `json:"models"`
+}
+
+func (w *wireRates) rates() (Rates, error) {
+	if w == nil {
+		return Rates{}, errors.New("usd_per_1m is required")
+	}
+	for name, v := range map[string]*float64{"input": w.Input, "output": w.Output, "cache_read": w.CacheRead, "cache_write": w.CacheWrite} {
+		if v == nil {
+			return Rates{}, fmt.Errorf("usd_per_1m.%s is required", name)
+		}
+	}
+	return Rates{Input: *w.Input, Output: *w.Output, CacheRead: *w.CacheRead, CacheWrite: *w.CacheWrite}, nil
+}
+
+func (w wireTariff) tariff() (Tariff, error) {
+	rates, err := w.Rates.rates()
+	if err != nil {
+		return Tariff{}, err
+	}
+	t := Tariff{Rates: rates}
+	for _, tier := range w.ContextTiers {
+		tierRates, errTier := tier.Rates.rates()
+		if errTier != nil {
+			return Tariff{}, fmt.Errorf("context tier above %d: %w", tier.AboveInputTokens, errTier)
+		}
+		t.ContextTiers = append(t.ContextTiers, ContextTier{AboveInputTokens: tier.AboveInputTokens, Rates: tierRates})
+	}
+	return t, nil
+}
+
 // DecodePriceBook parses and validates a pushed book. Unknown fields and
-// anything after the JSON value are refused; rates must be finite and not
-// negative, context tiers ascending, names trimmed and service tiers lowercase.
+// anything after the JSON value are refused; every tariff needs all four
+// rates, each finite, not negative and at most maxRate; context tiers
+// ascend, names are trimmed and service tiers lowercase.
 func DecodePriceBook(data []byte) (PriceBookDoc, error) {
-	var doc PriceBookDoc
+	var wire wireBook
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&doc); err != nil {
+	if err := decoder.Decode(&wire); err != nil {
 		return PriceBookDoc{}, err
 	}
 	var extra json.RawMessage
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		return PriceBookDoc{}, errors.New("unexpected content after the price book")
+	}
+	doc := PriceBookDoc{Version: wire.Version}
+	if wire.Models != nil {
+		doc.Models = make(map[string]ModelPrice, len(wire.Models))
+	}
+	for name, model := range wire.Models {
+		base, err := model.tariff()
+		if err != nil {
+			return PriceBookDoc{}, fmt.Errorf("model %q: %w", name, err)
+		}
+		price := ModelPrice{Tariff: base}
+		for tier, wt := range model.ServiceTiers {
+			t, errTier := wt.tariff()
+			if errTier != nil {
+				return PriceBookDoc{}, fmt.Errorf("model %q service tier %q: %w", name, tier, errTier)
+			}
+			if price.ServiceTiers == nil {
+				price.ServiceTiers = map[string]Tariff{}
+			}
+			price.ServiceTiers[tier] = t
+		}
+		doc.Models[name] = price
 	}
 	if doc.Version == "" || len(doc.Version) > maxVersionLength || strings.TrimSpace(doc.Version) != doc.Version {
 		return PriceBookDoc{}, fmt.Errorf("version must be 1..%d characters without surrounding spaces", maxVersionLength)
@@ -203,8 +304,8 @@ func (t Tariff) validate() error {
 
 func (r Rates) validate() error {
 	for _, v := range []float64{r.Input, r.Output, r.CacheRead, r.CacheWrite} {
-		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
-			return errors.New("rates must be finite and not negative")
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxRate {
+			return fmt.Errorf("rates must be finite, not negative and at most %d", maxRate)
 		}
 	}
 	return nil
@@ -298,6 +399,9 @@ func (b *PriceBook) Cost(model string, t Tokens) (Micros, bool) {
 func (t Tokens) at(r Rates) Micros {
 	sum := float64(max(t.Uncached, 0))*r.Input + float64(max(t.CacheRead, 0))*r.CacheRead +
 		float64(max(t.CacheWrite, 0))*r.CacheWrite + float64(max(t.Output, 0))*r.Output
+	if sum >= math.MaxInt64 { // float64(MaxInt64) is 2^63, one past the largest int64
+		return math.MaxInt64
+	}
 	return Micros(math.Round(sum))
 }
 
@@ -314,14 +418,25 @@ type windowKey struct {
 	kind Kind
 }
 
-// Meter is the sole writer of windows, receipts and the cached price book.
+// forward sends the spend of a rotated key's hash to its new hash until Until,
+// so a call that started before the rotation is charged to the new key.
+type forward struct {
+	To    string
+	Until time.Time
+}
+
+// maxForwardHops bounds the chain of rotations a record follows.
+const maxForwardHops = 8
+
+// Meter is the sole writer of windows, receipts, forwards and the cached price book.
 type Meter struct {
 	db       *sql.DB
 	now      func() time.Time
-	mu       sync.Mutex // guards windows and receipts
+	mu       sync.Mutex // guards windows, receipts and forwards
 	windows  map[windowKey]Window
 	receipts map[windowKey]Receipt
-	saveMu   sync.Mutex // serializes every write to db: Save, Reset, SetPrices
+	forwards map[string]forward // by the rotated key's hash
+	saveMu   sync.Mutex         // serializes every write to db: Save, Reset, SetPrices
 	prices   atomic.Pointer[PriceBook]
 }
 
@@ -336,7 +451,14 @@ CREATE TABLE IF NOT EXISTS windows (
   window_id    TEXT NOT NULL,
   started_at   INTEGER NOT NULL, -- Unix nanoseconds
   spent_micros INTEGER NOT NULL,
+  floor_at     INTEGER NOT NULL DEFAULT 0, -- Unix nanoseconds; 0 is none
+  unpriced     TEXT NOT NULL DEFAULT '[]', -- JSON array of model names
   PRIMARY KEY (key_hash, kind)
+);
+CREATE TABLE IF NOT EXISTS forwards (
+  from_hash TEXT PRIMARY KEY,
+  to_hash   TEXT NOT NULL,
+  until     INTEGER NOT NULL -- Unix nanoseconds
 );
 CREATE TABLE IF NOT EXISTS receipts (
   key_hash  TEXT NOT NULL,
@@ -352,13 +474,39 @@ CREATE TABLE IF NOT EXISTS price_book (
   received_at INTEGER NOT NULL -- Unix nanoseconds
 );`
 
+// errUnreadable marks a file whose contents can't be read: SQLite reports it
+// corrupt or not a database, or a row doesn't scan.
+var errUnreadable = errors.New("the window file's contents are unreadable")
+
+func unreadable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errUnreadable, err)
+}
+
+// sqliteCorrupt reports SQLite's answer for a damaged file or one that isn't a database.
+func sqliteCorrupt(err error) error {
+	var se sqlite3.Error
+	if errors.As(err, &se) && (se.Code == sqlite3.ErrCorrupt || se.Code == sqlite3.ErrNotADB) {
+		return unreadable(err)
+	}
+	return err
+}
+
 // Open opens or creates the meter's file (mode 0600) and loads its windows,
-// receipts and price book. An unreadable file is renamed to
-// <file>.bad-<time> and replaced by a new one, so limits count from zero.
+// receipts, forwards and price book. A file whose contents are unreadable is
+// renamed to <file>.bad-<time> and replaced by a new one, so limits count
+// from zero. Any other error (a permission, a lock) is returned with the file
+// left as it is; keys with a weekly limit then get 503. A stored book this
+// build can't decode is dropped with an error log, keeping the windows.
 func Open(path string) (*Meter, error) {
 	m, err := open(path)
 	if err == nil {
 		return m, nil
+	}
+	if !errors.Is(err, errUnreadable) {
+		return nil, err
 	}
 	bad := fmt.Sprintf("%s.bad-%s", path, time.Now().UTC().Format("20060102T150405Z"))
 	log.WithField("file", path).WithError(err).Errorf("key spend: the window file is unreadable; moving it to %s and starting a new one, so limits count from zero", bad)
@@ -386,7 +534,7 @@ func open(path string) (*Meter, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	m := &Meter{db: db, now: time.Now, windows: map[windowKey]Window{}, receipts: map[windowKey]Receipt{}}
+	m := &Meter{db: db, now: time.Now, windows: map[windowKey]Window{}, receipts: map[windowKey]Receipt{}, forwards: map[string]forward{}}
 	if err = m.load(); err != nil {
 		if errClose := db.Close(); errClose != nil {
 			log.WithError(errClose).Warn("key spend: close the window file")
@@ -398,43 +546,70 @@ func open(path string) (*Meter, error) {
 
 func (m *Meter) load() error {
 	if _, err := m.db.Exec(schema); err != nil {
-		return fmt.Errorf("create tables: %w", err)
+		return fmt.Errorf("create tables: %w", sqliteCorrupt(err))
 	}
-	rows, err := m.db.Query(`SELECT key_hash, kind, window_id, started_at, spent_micros FROM windows`)
+	rows, err := m.db.Query(`SELECT key_hash, kind, window_id, started_at, spent_micros, floor_at, unpriced FROM windows`)
 	if err != nil {
-		return err
+		return sqliteCorrupt(err)
 	}
 	for rows.Next() {
-		var hash, kind, id string
-		var started, spent int64
-		if err = rows.Scan(&hash, &kind, &id, &started, &spent); err != nil {
+		var hash, kind, id, unpriced string
+		var started, spent, floor int64
+		if err = rows.Scan(&hash, &kind, &id, &started, &spent, &floor, &unpriced); err != nil {
 			_ = rows.Close()
-			return err
+			return unreadable(err)
+		}
+		w := Window{ID: WindowID(id), StartedAt: time.Unix(0, started).UTC(), Spent: Micros(spent)}
+		if floor != 0 {
+			w.Floor = time.Unix(0, floor).UTC()
+		}
+		if err = json.Unmarshal([]byte(unpriced), &w.Unpriced); err != nil {
+			_ = rows.Close()
+			return unreadable(fmt.Errorf("unpriced models: %w", err))
+		}
+		if len(w.Unpriced) == 0 {
+			w.Unpriced = nil
 		}
 		if Kind(kind).Valid() && id != "" {
-			m.windows[windowKey{hash, Kind(kind)}] = Window{ID: WindowID(id), StartedAt: time.Unix(0, started).UTC(), Spent: Micros(spent)}
+			m.windows[windowKey{hash, Kind(kind)}] = w
 		}
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return sqliteCorrupt(err)
 	}
 	rows, err = m.db.Query(`SELECT key_hash, kind, window_id, reset_at FROM receipts`)
 	if err != nil {
-		return err
+		return sqliteCorrupt(err)
 	}
 	for rows.Next() {
 		var hash, kind, id string
 		var at int64
 		if err = rows.Scan(&hash, &kind, &id, &at); err != nil {
 			_ = rows.Close()
-			return err
+			return unreadable(err)
 		}
 		if Kind(kind).Valid() {
 			m.receipts[windowKey{hash, Kind(kind)}] = Receipt{WindowID: WindowID(id), At: time.Unix(0, at).UTC()}
 		}
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
+		return sqliteCorrupt(err)
+	}
+	rows, err = m.db.Query(`SELECT from_hash, to_hash, until FROM forwards`)
+	if err != nil {
+		return sqliteCorrupt(err)
+	}
+	for rows.Next() {
+		var from, to string
+		var until int64
+		if err = rows.Scan(&from, &to, &until); err != nil {
+			_ = rows.Close()
+			return unreadable(err)
+		}
+		m.forwards[from] = forward{To: to, Until: time.Unix(0, until).UTC()}
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return sqliteCorrupt(err)
 	}
 	var data []byte
 	var received int64
@@ -443,11 +618,12 @@ func (m *Meter) load() error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return sqliteCorrupt(err)
 	}
 	doc, err := DecodePriceBook(data)
 	if err != nil {
-		return fmt.Errorf("stored price book: %w", err)
+		log.WithError(err).Error("key spend: the stored price book can't be read by this build; keys with a weekly limit get 503 until CPAMP pushes prices again")
+		return nil
 	}
 	m.prices.Store(newPriceBook(doc, time.Unix(0, received).UTC()))
 	return nil
@@ -510,42 +686,84 @@ func (m *Meter) Admit(hash string, limits []Limit, models []string, now time.Tim
 
 // HandleUsage is the accounting sink Manager.Publish calls inline, so a
 // finished call counts before the next admission. It prices the record's
-// model; a model without a price costs the book's highest rates. A record
-// whose RequestedAt precedes the key's last reset is dropped: it belongs to
-// the cleared window. A call that costs nothing (a failure without tokens)
-// opens no window.
+// model; a model without a price costs the book's highest rates and is listed
+// in the window. The record's key follows a rotation to the key's current
+// hash. A record is dropped when its RequestedAt precedes the key's last
+// reset, or the end of an expired window (it belongs to that week); a record
+// requested in the current week before the first charge opened the window
+// counts. A call that costs nothing (a failure without tokens) opens no window.
 func (m *Meter) HandleUsage(_ context.Context, record coreusage.Record) {
 	if m == nil || record.APIKey == "" {
 		return
 	}
-	cost := m.cost(record)
+	cost, unpriced := m.cost(record)
 	if cost <= 0 {
 		return
 	}
-	hash := HashKey(record.APIKey)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
+	hash := m.ownerLocked(HashKey(record.APIKey), now)
+	requestedBefore := func(t time.Time) bool {
+		return !record.RequestedAt.IsZero() && !t.IsZero() && record.RequestedAt.Before(t)
+	}
+	drop := func(why string) {
+		log.WithField("key_hash", hash).WithField("request_id", record.RequestID).Info("key spend: dropped a call requested before " + why)
+	}
 	for kind := range lengths {
 		k := windowKey{hash, kind}
-		if r, ok := m.receipts[k]; ok && !record.RequestedAt.IsZero() && record.RequestedAt.Before(r.At) {
-			log.WithField("key_hash", hash).WithField("request_id", record.RequestID).
-				Info("key spend: dropped a call requested before the key's last reset")
+		if r, ok := m.receipts[k]; ok && requestedBefore(r.At) {
+			drop("the key's last reset")
 			continue
 		}
-		w := m.windows[k].At(kind, now)
+		stored := m.windows[k]
+		w := stored.At(kind, now)
 		if w.ID == "" {
-			w = Window{ID: WindowID(uuid.NewString()), StartedAt: now}
+			var floor time.Time
+			if stored.ID != "" {
+				floor = stored.ResetsAt(kind)
+			}
+			if requestedBefore(floor) {
+				drop("its window expired")
+				continue
+			}
+			w = Window{ID: WindowID(uuid.NewString()), StartedAt: now, Floor: floor}
+		} else if requestedBefore(w.Floor) {
+			drop("the previous window expired")
+			continue
 		}
-		w.Spent += cost
+		w.Spent = w.Spent.plus(cost)
+		w.Unpriced = withUnpriced(w.Unpriced, unpriced)
 		m.windows[k] = w
 	}
 }
 
-func (m *Meter) cost(record coreusage.Record) Micros {
+// ownerLocked follows the hash's rotations that are still forwarding at now.
+func (m *Meter) ownerLocked(hash string, now time.Time) string {
+	for range maxForwardHops {
+		f, ok := m.forwards[hash]
+		if !ok || !now.Before(f.Until) {
+			break
+		}
+		hash = f.To
+	}
+	return hash
+}
+
+// withUnpriced returns names with model added once, as a new slice so a
+// Standing already handed out never changes.
+func withUnpriced(names []string, model string) []string {
+	if model == "" || slices.Contains(names, model) || len(names) >= maxUnpriced {
+		return names
+	}
+	return append(slices.Clone(names), model)
+}
+
+// cost prices the record, and names its model when the book has no price for it.
+func (m *Meter) cost(record coreusage.Record) (Micros, string) {
 	book := m.Prices()
 	if book == nil {
-		return 0
+		return 0, ""
 	}
 	detail := coreusage.EnsureTokenBreakdownForProvider(record.Detail, record.Provider, record.ExecutorType)
 	b := detail.TokenBreakdown
@@ -557,14 +775,14 @@ func (m *Meter) cost(record coreusage.Record) Micros {
 		Output: b.Output.TotalTokens + b.UnclassifiedTokens, ServiceTier: serviceTier(record),
 	}
 	if c, ok := book.Cost(record.Model, t); ok {
-		return c
+		return c, ""
 	}
 	c := t.at(book.highest)
 	if c > 0 {
 		log.WithField("model", record.Model).WithField("request_id", record.RequestID).
 			Warn("key spend: the call's model has no price; charged at the book's highest rates")
 	}
-	return c
+	return c, strings.TrimSpace(record.Model)
 }
 
 // serviceTier is the tier the call was billed at: the upstream's answer first.
@@ -624,7 +842,7 @@ func (m *Meter) Reset(hash string, kind Kind, expected WindowID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := windowKey{hash, kind}
-	current := m.windows[k]
+	current := m.windows[k].At(kind, m.now()) // an expired window is no longer the key's current one
 	if current.ID != expected {
 		if r, ok := m.receipts[k]; ok && r.WindowID == expected {
 			return nil
@@ -651,32 +869,68 @@ func (m *Meter) Reset(hash string, kind Kind, expected WindowID) error {
 	return nil
 }
 
-// Move gives the key hash to its open windows and reset receipts, as a key
-// rotation does, and saves before it returns.
+// Move gives the key hash to its windows and reset receipts, as a key
+// rotation does, merging them into any window the new hash already has, and
+// forwards the old hash's later records to the new one for a window length,
+// so a call that started before the rotation is charged to the new key. It
+// saves before it returns.
 func (m *Meter) Move(from, to string) error {
 	if m == nil || from == to {
 		return nil
 	}
-	moved := false
 	m.mu.Lock()
+	now := m.now()
 	for kind := range lengths {
 		old, next := windowKey{from, kind}, windowKey{to, kind}
 		if w, ok := m.windows[old]; ok {
-			m.windows[next] = w
+			m.windows[next] = mergeWindows(kind, now, w, m.windows[next])
 			delete(m.windows, old)
-			moved = true
 		}
 		if r, ok := m.receipts[old]; ok {
-			m.receipts[next] = r
+			if current, has := m.receipts[next]; !has || r.At.After(current.At) {
+				m.receipts[next] = r
+			}
 			delete(m.receipts, old)
-			moved = true
 		}
 	}
-	m.mu.Unlock()
-	if !moved {
-		return nil
+	longest := time.Duration(0)
+	for _, l := range lengths {
+		longest = max(longest, l)
 	}
+	m.forwards[from] = forward{To: to, Until: now.Add(longest)}
+	delete(m.forwards, to) // the new hash is a live key again, as after a rotation back to it
+	m.mu.Unlock()
 	return m.Save()
+}
+
+// mergeWindows joins a moved window into the one already on the new hash:
+// both open add up in the older one; otherwise the open one wins, and of two
+// expired ones the later keeps its fence.
+func mergeWindows(kind Kind, now time.Time, moved, existing Window) Window {
+	if existing.ID == "" {
+		return moved
+	}
+	movedOpen, existingOpen := moved.At(kind, now).ID != "", existing.At(kind, now).ID != ""
+	switch {
+	case movedOpen && existingOpen:
+		base, other := moved, existing
+		if other.StartedAt.Before(base.StartedAt) {
+			base, other = other, base
+		}
+		base.Spent = base.Spent.plus(other.Spent)
+		for _, name := range other.Unpriced {
+			base.Unpriced = withUnpriced(base.Unpriced, name)
+		}
+		return base
+	case existingOpen:
+		return existing
+	case movedOpen:
+		return moved
+	case existing.StartedAt.After(moved.StartedAt):
+		return existing
+	default:
+		return moved
+	}
 }
 
 // Prices returns the current price book, nil before the first push.
@@ -739,6 +993,15 @@ func (m *Meter) Save() error {
 	for k, r := range m.receipts {
 		receipts = append(receipts, receiptRow{k, r})
 	}
+	now := m.now()
+	forwards := make(map[string]forward, len(m.forwards))
+	for from, f := range m.forwards {
+		if !now.Before(f.Until) {
+			delete(m.forwards, from)
+			continue
+		}
+		forwards[from] = f
+	}
 	m.mu.Unlock()
 	if afterSnapshot != nil {
 		afterSnapshot()
@@ -750,9 +1013,28 @@ func (m *Meter) Save() error {
 		if _, err := tx.Exec(`DELETE FROM receipts`); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM forwards`); err != nil {
+			return err
+		}
 		for _, row := range windows {
-			if _, err := tx.Exec(`INSERT INTO windows (key_hash, kind, window_id, started_at, spent_micros) VALUES (?, ?, ?, ?, ?)`,
-				row.k.hash, string(row.k.kind), string(row.w.ID), row.w.StartedAt.UnixNano(), int64(row.w.Spent)); err != nil {
+			var floor int64
+			if !row.w.Floor.IsZero() {
+				floor = row.w.Floor.UnixNano()
+			}
+			unpriced, err := json.Marshal(row.w.Unpriced)
+			if err != nil {
+				return err
+			}
+			if row.w.Unpriced == nil {
+				unpriced = []byte("[]")
+			}
+			if _, err = tx.Exec(`INSERT INTO windows (key_hash, kind, window_id, started_at, spent_micros, floor_at, unpriced) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				row.k.hash, string(row.k.kind), string(row.w.ID), row.w.StartedAt.UnixNano(), int64(row.w.Spent), floor, string(unpriced)); err != nil {
+				return err
+			}
+		}
+		for from, f := range forwards {
+			if _, err := tx.Exec(`INSERT INTO forwards (from_hash, to_hash, until) VALUES (?, ?, ?)`, from, f.To, f.Until.UnixNano()); err != nil {
 				return err
 			}
 		}

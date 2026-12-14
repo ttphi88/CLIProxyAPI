@@ -656,7 +656,7 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		}
 	}
 	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range handlers.WithoutAccountLimitHeaders(c.Writer.Header(), msg.Addon) { // fork: key spend
+		for key, values := range h.KeySpendErrorAddon(c, msg.Addon) { // fork: key spend
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
 				continue
 			}

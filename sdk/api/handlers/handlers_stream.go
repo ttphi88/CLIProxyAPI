@@ -161,7 +161,7 @@ func (h *BaseAPIHandler) ExecuteImageStreamWithAuthManager(ctx context.Context, 
 }
 
 func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
-	if errMsg := h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, nil, modelName, rawJSON)); errMsg != nil { // fork: key spend
+	if errMsg := h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, nil, modelName)); errMsg != nil { // fork: key spend
 		data, errs := refusedStream(errMsg)
 		return data, nil, errs
 	}
@@ -499,6 +499,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			}
 		}
 	}()
+	upstreamHeaders = h.KeySpendUpstreamHeaders(ctx, upstreamHeaders) // fork: key spend
 	return dataChan, upstreamHeaders, errChan
 }
 
@@ -541,7 +542,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
-	if errMsg = h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, providers, normalizedModel, rawJSON)); errMsg != nil { // fork: key spend
+	if errMsg = h.admitKeySpend(ctx, entryProtocol, h.keySpendCallModels(ctx, providers, normalizedModel, rawJSON)); errMsg != nil { // fork: key spend
 		data, errs := refusedStream(errMsg)
 		return data, nil, errs
 	}
@@ -1062,6 +1063,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 		}
 	}()
+	upstreamHeaders = h.KeySpendUpstreamHeaders(ctx, upstreamHeaders) // fork: key spend
 	return dataChan, upstreamHeaders, errChan
 }
 

@@ -24,6 +24,8 @@ type spendWindowView struct {
 	StartedAt time.Time         `json:"started_at"`
 	ResetsAt  time.Time         `json:"resets_at"`
 	SpentUSD  float64           `json:"spent_usd"`
+	// UnpricedModels are the models this window charged at the book's highest rates.
+	UnpricedModels []string `json:"unpriced_models"`
 }
 
 type keyUsageView struct {
@@ -86,7 +88,32 @@ func windowView(w keyspend.Window) *spendWindowView {
 	if w.ID == "" {
 		return nil
 	}
-	return &spendWindowView{WindowID: w.ID, StartedAt: w.StartedAt.UTC(), ResetsAt: w.ResetsAt(keyspend.Weekly).UTC(), SpentUSD: w.Spent.USD()}
+	return &spendWindowView{WindowID: w.ID, StartedAt: w.StartedAt.UTC(), ResetsAt: w.ResetsAt(keyspend.Weekly).UTC(), SpentUSD: w.Spent.USD(),
+		UnpricedModels: append([]string{}, w.Unpriced...)}
+}
+
+// refuseLimitWithoutPrices answers 400 price_book_missing when p sets a weekly
+// limit other than the one stored for id while CPA has no price book: every
+// call of the key would get 503 until CPAMP pushes prices. It reports whether
+// it answered.
+func (a *ManagementAPI) refuseLimitWithoutPrices(c *gin.Context, id PolicyID, p Policy) bool {
+	if p.WeeklyLimit == nil || a.Meter.Prices() != nil {
+		return false
+	}
+	if doc, err := a.Store.Document(); err == nil {
+		current := doc.Default
+		if !id.IsDefault {
+			current = nil
+			if entry, ok := doc.Keys[id.Hash]; ok {
+				current = &entry
+			}
+		}
+		if current != nil && current.WeeklyLimit != nil && *current.WeeklyLimit == *p.WeeklyLimit {
+			return false
+		}
+	}
+	writeError(c, http.StatusBadRequest, "price_book_missing", "CPA has no price book yet, so it can't count a weekly limit; push prices first")
+	return true
 }
 
 // usage lists every current client key with its weekly limit (its own or the

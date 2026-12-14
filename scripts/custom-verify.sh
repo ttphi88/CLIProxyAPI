@@ -126,7 +126,10 @@ check() {
     internal/api/request_log_calls.go internal/api/request_log_calls_test.go sdk/cliproxy/usage/session_ids.go
     sdk/cliproxy/usage/session_ids_test.go internal/redisqueue/plugin.go internal/reqlogapi cmd/reqlog-api
     internal/keyspend sdk/cliproxy/usage/accounting_sink.go sdk/cliproxy/usage/accounting_sink_test.go
-    sdk/api/handlers/key_spend.go sdk/api/handlers/openai/openai_responses_websocket_keyspend.go)
+    sdk/api/handlers/key_spend.go sdk/api/handlers/openai/openai_responses_websocket_keyspend.go
+    sdk/api/handlers/key_spend_test.go sdk/api/handlers/websocket_sessions.go sdk/api/handlers/gemini/key_spend_test.go
+    sdk/api/handlers/openai/openai_responses_websocket_keyspend_test.go sdk/cliproxy/auth/key_spend_models.go
+    sdk/cliproxy/auth/key_spend_models_test.go internal/api/server_keyspend_test.go)
   gofmt_clean() {
     local bad
     bad=$(gofmt -l "${fork[@]}")
@@ -137,7 +140,7 @@ check() {
   step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/... ./internal/keypolicy/ \
     ./internal/reqlogapi/... ./cmd/reqlog-api/ ./internal/keyspend/
   step "go test reqlogdb, logging, api" go test -skip "$FLAKY" ./internal/reqlogdb/ ./internal/logging/ ./internal/api/...
-  step "go test keypolicy, keyspend, handlers, auth key reserve" go_test_keypolicy
+  step "go test keypolicy, keyspend, handlers, auth key reserve, spend on Gemini and duplex" go_test_keypolicy
   step "go test Responses WebSocket idle close" go test -run IdleClose ./sdk/api/handlers/openai/
   step "go test calls, session rule, Redis feed, reqlog-api, reqlog backfill" \
     go test ./internal/reqlogapi/... ./sdk/cliproxy/usage/ ./internal/redisqueue/ ./cmd/reqlog/
@@ -145,7 +148,8 @@ check() {
 }
 
 go_test_keypolicy() {
-  go test ./internal/keypolicy/ ./internal/keyspend/ ./sdk/api/handlers/ && go test -run KeyReserve ./sdk/cliproxy/auth/
+  go test ./internal/keypolicy/ ./internal/keyspend/ ./sdk/api/handlers/ && go test -run 'KeyReserve|BillingModels' ./sdk/cliproxy/auth/ &&
+    go test -run CappedKey ./sdk/api/handlers/gemini/ && go test -run DuplexTurn ./sdk/api/handlers/openai/
 }
 
 # expect <description> <command...>: a smoke assertion.

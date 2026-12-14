@@ -2,8 +2,11 @@ package keyspend
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -160,7 +163,7 @@ func TestResetReportsAFailedWrite(t *testing.T) {
 	if err := m.Reset(HashKey("k"), Weekly, before.ID); err == nil {
 		t.Fatal("Reset with a closed file answered nil, want the write error")
 	}
-	if s := standing(t, m, "k"); s.Window != before.Window {
+	if s := standing(t, m, "k"); !reflect.DeepEqual(s.Window, before.Window) {
 		t.Fatalf("after a failed reset: %+v, want %+v kept", s.Window, before.Window)
 	}
 }
@@ -278,7 +281,7 @@ func TestSaveAndReopenKeepWindowsAndPrices(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened := openMeter(t, path, c)
-	if after := standing(t, reopened, "k"); after.Window != before.Window {
+	if after := standing(t, reopened, "k"); !reflect.DeepEqual(after.Window, before.Window) {
 		t.Fatalf("after a reopen: %+v, want %+v", after.Window, before.Window)
 	}
 	if b := reopened.Prices(); b == nil || b.Version() != "v1" || !b.Priced("m") {
@@ -315,14 +318,14 @@ func TestMoveGivesTheWindowToTheNewHash(t *testing.T) {
 	if err := m.Move(HashKey("old"), HashKey("new")); err != nil {
 		t.Fatal(err)
 	}
-	if s := standing(t, m, "new"); s.Window != before.Window {
+	if s := standing(t, m, "new"); !reflect.DeepEqual(s.Window, before.Window) {
 		t.Fatalf("the new key: %+v, want %+v", s.Window, before.Window)
 	}
 	if s := standing(t, m, "old"); s.ID != "" {
 		t.Fatalf("the old key still has a window: %+v", s)
 	}
 	reopened := openMeter(t, path, c) // Move saves before it returns
-	if s := standing(t, reopened, "new"); s.Window != before.Window {
+	if s := standing(t, reopened, "new"); !reflect.DeepEqual(s.Window, before.Window) {
 		t.Fatalf("the file after Move: %+v, want %+v", s.Window, before.Window)
 	}
 }
@@ -398,13 +401,13 @@ func TestDecodePriceBookRefusesBadBooks(t *testing.T) {
 	for name, body := range map[string]string{
 		"no version":       `{"version":"","models":{}}`,
 		"no models":        `{"version":"v"}`,
-		"negative rate":    `{"version":"v","models":{"m":{"usd_per_1m":{"input":-1}}}}`,
+		"negative rate":    `{"version":"v","models":{"m":{"usd_per_1m":{"input":-1,"output":2,"cache_read":0,"cache_write":0}}}}`,
 		"unknown field":    `{"version":"v","models":{},"extra":1}`,
 		"trailing content": good + `{}`,
-		"descending tiers": `{"version":"v","models":{"m":{"usd_per_1m":{},"context_tiers":[{"above_input_tokens":200,"usd_per_1m":{}},{"above_input_tokens":100,"usd_per_1m":{}}]}}}`,
-		"zero tier":        `{"version":"v","models":{"m":{"usd_per_1m":{},"context_tiers":[{"above_input_tokens":0,"usd_per_1m":{}}]}}}`,
-		"uppercase tier":   `{"version":"v","models":{"m":{"usd_per_1m":{},"service_tiers":{"Priority":{"usd_per_1m":{}}}}}}`,
-		"spaced model":     `{"version":"v","models":{" m":{"usd_per_1m":{}}}}`,
+		"descending tiers": `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"context_tiers":[{"above_input_tokens":200,"usd_per_1m":` + rates + `},{"above_input_tokens":100,"usd_per_1m":` + rates + `}]}}}`,
+		"zero tier":        `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"context_tiers":[{"above_input_tokens":0,"usd_per_1m":` + rates + `}]}}}`,
+		"uppercase tier":   `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"service_tiers":{"Priority":{"usd_per_1m":` + rates + `}}}}}`,
+		"spaced model":     `{"version":"v","models":{" m":{"usd_per_1m":` + rates + `}}}`,
 	} {
 		if _, err := DecodePriceBook([]byte(body)); err == nil {
 			t.Errorf("%s: accepted, want an error", name)
@@ -413,3 +416,253 @@ func TestDecodePriceBookRefusesBadBooks(t *testing.T) {
 }
 
 func writeFile(path, content string) error { return os.WriteFile(path, []byte(content), 0o600) }
+
+// rates is a complete usd_per_1m object for hand-written books.
+const rates = `{"input":1,"output":2,"cache_read":0,"cache_write":0}`
+
+func TestDecodePriceBookRequiresEveryRate(t *testing.T) {
+	zeros := `{"version":"v","models":{"m":{"usd_per_1m":{"input":0,"output":0,"cache_read":0,"cache_write":0}}}}`
+	if doc, err := DecodePriceBook([]byte(zeros)); err != nil || !newPriceBook(doc, t0).Priced("m") {
+		t.Fatalf("explicit zero rates: %v, want a priced model", err)
+	}
+	for name, body := range map[string]string{
+		"no tariff":                    `{"version":"v","models":{"m":{}}}`,
+		"empty rates":                  `{"version":"v","models":{"m":{"usd_per_1m":{}}}}`,
+		"no cache_write":               `{"version":"v","models":{"m":{"usd_per_1m":{"input":1,"output":2,"cache_read":0}}}}`,
+		"null rates":                   `{"version":"v","models":{"m":{"usd_per_1m":null}}}`,
+		"context tier without rates":   `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"context_tiers":[{"above_input_tokens":100}]}}}`,
+		"context tier missing a rate":  `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"context_tiers":[{"above_input_tokens":100,"usd_per_1m":{"input":1,"output":2,"cache_read":0}}]}}}`,
+		"service tier without rates":   `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"service_tiers":{"priority":{}}}}}`,
+		"service tier missing a rate":  `{"version":"v","models":{"m":{"usd_per_1m":` + rates + `,"service_tiers":{"priority":{"usd_per_1m":{"output":2,"cache_read":0,"cache_write":0}}}}}}`,
+		"rate above $1,000,000 per 1M": `{"version":"v","models":{"m":{"usd_per_1m":{"input":0,"output":1e300,"cache_read":0,"cache_write":0}}}}`,
+	} {
+		if _, err := DecodePriceBook([]byte(body)); err == nil {
+			t.Errorf("%s: accepted, want an error", name)
+		}
+	}
+	top := `{"version":"v","models":{"m":{"usd_per_1m":{"input":1000000,"output":1000000,"cache_read":1000000,"cache_write":1000000}}}}`
+	if _, err := DecodePriceBook([]byte(top)); err != nil {
+		t.Fatalf("rates of exactly $1,000,000 per 1M: %v", err)
+	}
+}
+
+func TestSpendSaturatesInsteadOfWrapping(t *testing.T) {
+	c := &clock{at: t0}
+	m := openMeter(t, filepath.Join(t.TempDir(), File), c)
+	// A book built in memory skips DecodePriceBook's bound, as a future caller might.
+	m.prices.Store(newPriceBook(PriceBookDoc{Version: "huge", Models: map[string]ModelPrice{
+		"m": {Tariff: Tariff{Rates: Rates{Input: 1e300, Output: 1e300}}},
+	}}, t0))
+	m.HandleUsage(t.Context(), call("k", t0))
+	m.HandleUsage(t.Context(), call("k", t0))
+	if s := standing(t, m, "k"); s.Spent != math.MaxInt64 || !s.Exhausted() {
+		t.Fatalf("spend %d after two $1e300/M calls, want %d and exhausted", s.Spent, int64(math.MaxInt64))
+	}
+}
+
+func TestRecordFromAnExpiredWeekIsNotChargedToTheNext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("k", t0))
+	end := t0.Add(Weekly.Length())
+	// After the expiry, before any new window: a call from the old week opens nothing.
+	c.at = end.Add(time.Minute)
+	m.HandleUsage(t.Context(), call("k", end.Add(-time.Second)))
+	if s := standing(t, m, "k"); s.ID != "" || s.Spent != 0 {
+		t.Fatalf("a call from the expired week opened %+v", s.Window)
+	}
+	// A call requested after the expiry but before the new window opened is charged (the builder's rule).
+	m.HandleUsage(t.Context(), call("k", end.Add(time.Second)))
+	// A call from the old week that ends after the new window opened is not.
+	c.at = end.Add(2 * time.Minute)
+	m.HandleUsage(t.Context(), call("k", end.Add(-time.Second)))
+	if s := standing(t, m, "k"); s.Spent != callCost || !s.StartedAt.Equal(end.Add(time.Minute)) {
+		t.Fatalf("new week %+v, want %d from %s", s.Window, callCost, end.Add(time.Minute))
+	}
+	// The fence survives a restart.
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openMeter(t, path, c)
+	reopened.HandleUsage(t.Context(), call("k", end.Add(-time.Second)))
+	if s := standing(t, reopened, "k"); s.Spent != callCost {
+		t.Fatalf("after a restart, a call from the expired week made %d, want %d", s.Spent, callCost)
+	}
+}
+
+func TestResetRefusesAnExpiredWindow(t *testing.T) {
+	c := &clock{at: t0}
+	m := openMeter(t, filepath.Join(t.TempDir(), File), c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("k", t0))
+	id := standing(t, m, "k").ID
+	c.at = t0.Add(Weekly.Length() + time.Minute)
+	if err := m.Reset(HashKey("k"), Weekly, id); !errors.Is(err, ErrWindowChanged) {
+		t.Fatalf("reset of an expired window: %v, want ErrWindowChanged", err)
+	}
+	// No receipt was written, so a call requested in the new week still counts.
+	m.HandleUsage(t.Context(), call("k", t0.Add(Weekly.Length()+time.Second)))
+	if s := standing(t, m, "k"); s.Spent != callCost {
+		t.Fatalf("new week spent %d, want %d", s.Spent, callCost)
+	}
+}
+
+func TestLateRecordAfterRotationChargesTheNewKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("old", t0))
+	m.HandleUsage(t.Context(), call("new", t0)) // the new key was used between the swap and the move
+	c.at = t0.Add(time.Minute)
+	if err := m.Move(HashKey("old"), HashKey("new")); err != nil {
+		t.Fatal(err)
+	}
+	if s := standing(t, m, "new"); s.Spent != 2*callCost || !s.StartedAt.Equal(t0) {
+		t.Fatalf("after the move the new key has %+v, want both windows merged: %d from %s", s.Window, 2*callCost, t0)
+	}
+	m.HandleUsage(t.Context(), call("old", t0.Add(time.Second))) // a call that started before the rotation
+	if s := standing(t, m, "new"); s.Spent != 3*callCost {
+		t.Fatalf("new key spent %d after a late old-key record, want %d (old=%d)", s.Spent, 3*callCost, standing(t, m, "old").Spent)
+	}
+	if s := standing(t, m, "old"); s.ID != "" {
+		t.Fatalf("the old key opened %+v", s.Window)
+	}
+	reopened := openMeter(t, path, c) // the move saved the merged window and the forward
+	reopened.HandleUsage(t.Context(), call("old", t0.Add(time.Second)))
+	if s := standing(t, reopened, "new"); s.Spent != 3*callCost {
+		t.Fatalf("after a restart the new key spent %d, want %d", s.Spent, 3*callCost)
+	}
+	// A week after the move the forward is gone: the old key is its own again.
+	c.at = t0.Add(time.Minute + Weekly.Length())
+	reopened.HandleUsage(t.Context(), call("old", c.at))
+	if s := standing(t, reopened, "old"); s.Spent != callCost {
+		t.Fatalf("a week after the move the old key spent %d, want %d", s.Spent, callCost)
+	}
+}
+
+func TestOpenReturnsAPermissionErrorAndKeepsTheFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("k", t0))
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if m2, err := Open(path); err == nil {
+		_ = m2.db.Close()
+		t.Fatal("Open of a file it can't write succeeded, want the permission error")
+	}
+	if matches, _ := filepath.Glob(path + ".bad-*"); len(matches) != 0 {
+		t.Fatalf("a permission error moved the file aside: %v", matches)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s := standing(t, openMeter(t, path, c), "k"); s.Spent != callCost {
+		t.Fatalf("after the permission is fixed: spent %d, want %d", s.Spent, callCost)
+	}
+}
+
+func TestUndecodableStoredBookKeepsTheWindows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("k", t0))
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// A book from a newer build, with a field this one doesn't know.
+	if _, err := m.db.Exec(`UPDATE price_book SET book = ? WHERE id = 1`, []byte(`{"version":"v2","models":{"m":{"usd_per_1m":`+rates+`,"per_image":1}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openMeter(t, path, c)
+	if s := standing(t, reopened, "k"); s.Spent != callCost {
+		t.Fatalf("after reopen spent=%d, want %d", s.Spent, callCost)
+	}
+	if reopened.Prices() != nil {
+		t.Fatal("an undecodable stored book was used")
+	}
+	if matches, _ := filepath.Glob(path + ".bad-*"); len(matches) != 0 {
+		t.Fatalf("the file was moved aside: %v", matches)
+	}
+}
+
+func TestUnpricedModelsAreListedPerWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), File)
+	c := &clock{at: t0}
+	m := openMeter(t, path, c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("k", t0))
+	for _, model := range []string{"other", "other", "third"} {
+		r := call("k", t0)
+		r.Model = model
+		m.HandleUsage(t.Context(), r)
+	}
+	if got := standing(t, m, "k").Unpriced; !slices.Equal(got, []string{"other", "third"}) {
+		t.Fatalf("unpriced models %v, want [other third]", got)
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openMeter(t, path, c)
+	s := standing(t, reopened, "k")
+	if !slices.Equal(s.Unpriced, []string{"other", "third"}) {
+		t.Fatalf("after reopen unpriced models %v, want [other third]", s.Unpriced)
+	}
+	if err := reopened.Reset(HashKey("k"), Weekly, s.ID); err != nil {
+		t.Fatal(err)
+	}
+	reopened.HandleUsage(t.Context(), call("k", c.at.Add(time.Second)))
+	c.at = c.at.Add(time.Second)
+	if got := standing(t, reopened, "k").Unpriced; len(got) != 0 {
+		t.Fatalf("after a reset the new window lists %v", got)
+	}
+}
+
+// A rotation back to an earlier key makes that hash live again: its old
+// forward goes, so records never loop between the two hashes.
+func TestRotationBackToAnEarlierKeyEndsItsForward(t *testing.T) {
+	c := &clock{at: t0}
+	m := openMeter(t, filepath.Join(t.TempDir(), File), c)
+	if err := m.SetPrices(book()); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("a", t0))
+	if err := m.Move(HashKey("a"), HashKey("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Move(HashKey("b"), HashKey("a")); err != nil {
+		t.Fatal(err)
+	}
+	m.HandleUsage(t.Context(), call("a", t0))
+	m.HandleUsage(t.Context(), call("b", t0)) // a call on b that started before b was rotated away
+	if s := standing(t, m, "a"); s.Spent != 3*callCost {
+		t.Fatalf("key a spent %d, want %d (b=%d)", s.Spent, 3*callCost, standing(t, m, "b").Spent)
+	}
+}

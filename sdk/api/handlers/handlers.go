@@ -584,6 +584,8 @@ type BaseAPIHandler struct {
 	ModelRouterHost PluginModelRouterHost
 
 	KeyPolicy *keypolicy.Enforcer // fork: client-key policy; nil enforces nothing
+
+	Websockets WebsocketSessions // fork: key spend: drained before the meter's final save
 }
 
 // NewBaseAPIHandlers creates a new API handlers instance.

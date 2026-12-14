@@ -42,33 +42,61 @@ func (h *BaseAPIHandler) admitKeySpend(ctx context.Context, entryProtocol string
 }
 
 // keySpendBillingModels names the models the call's usage records will be
-// priced by: each account's execution model for the routed model (an alias
-// resolves to its upstream name), else the routed model, without a thinking
-// suffix; on Codex also the image tool's model, which the executor may add.
-// Plugin and Home paths pass no providers and bill their model. It returns
-// nil for a key without a weekly limit, which needs no check.
-func (h *BaseAPIHandler) keySpendBillingModels(ctx context.Context, providers []string, model string, rawJSON []byte) []string {
+// priced by: every model execution may run on each account that serves the
+// routed model (the whole pool of a pooled alias; an exact suffixed alias
+// resolves as execution resolves it), else the routed model, each without its
+// thinking suffix. Plugin and Home paths pass no providers and bill their
+// model. It returns nil for a key without a weekly limit, which needs no
+// check. Token counts use it alone: they run no image tool.
+func (h *BaseAPIHandler) keySpendBillingModels(ctx context.Context, providers []string, model string) []string {
 	if h == nil || h.KeyPolicy == nil || !h.KeyPolicy.HasWeeklyLimit(coreusage.APIKeyFromContext(ctx)) {
 		return nil
 	}
-	base := withoutThinkingSuffix(model)
 	var out []string
+	add := func(name string) {
+		if name = withoutThinkingSuffix(name); name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
 	if h.AuthManager != nil && len(providers) > 0 {
-		for _, auth := range h.AuthManager.AccountsForModel(providers, base) {
-			if resolved := withoutThinkingSuffix(h.AuthManager.ResolveExecutionModel(auth, base)); resolved != "" && !slices.Contains(out, resolved) {
-				out = append(out, resolved)
+		for _, auth := range h.AuthManager.AccountsForModel(providers, model) {
+			for _, billed := range h.AuthManager.BillingModels(auth, model) {
+				add(billed)
 			}
 		}
 	}
 	if len(out) == 0 {
-		out = append(out, base)
-	}
-	if slices.Contains(providers, "codex") {
-		if image := keyspend.CodexImageToolModel(rawJSON); image != "" && !slices.Contains(out, image) {
-			out = append(out, image)
-		}
+		add(model)
 	}
 	return out
+}
+
+// keySpendCallModels adds, to the billing models of a call routed to Codex
+// whose request carries an image_generation tool, the model that tool bills.
+// A tool the executor adds on its own is charged at the book's highest rates
+// when its model has no price.
+func (h *BaseAPIHandler) keySpendCallModels(ctx context.Context, providers []string, model string, rawJSON []byte) []string {
+	out := h.keySpendBillingModels(ctx, providers, model)
+	if len(out) == 0 || !slices.Contains(providers, "codex") || !hasImageGenerationTool(rawJSON) {
+		return out
+	}
+	if image := keyspend.CodexImageToolModel(rawJSON); image != "" && !slices.Contains(out, image) {
+		out = append(out, image)
+	}
+	return out
+}
+
+func hasImageGenerationTool(body []byte) bool {
+	tools := ojson.GetBytesNoCopy(body, "tools")
+	if !tools.IsArray() {
+		return false
+	}
+	for _, tool := range tools.Array() {
+		if tool.Get("type").String() == "image_generation" {
+			return true
+		}
+	}
+	return false
 }
 
 func withoutThinkingSuffix(model string) string {
@@ -79,14 +107,27 @@ func withoutThinkingSuffix(model string) string {
 	return name
 }
 
-// WithoutAccountLimitHeaders drops the account's limit headers from src when
-// dst already carries a limit header, which only admitKeySpend sets before
-// the upstream's headers are copied: the key's values win. The success copy
-// (WriteUpstreamHeaders) and the error writers call it.
-func WithoutAccountLimitHeaders(dst, src http.Header) http.Header {
-	if len(src) == 0 || !hasLimitHeader(dst) {
+// KeySpendUpstreamHeaders drops every account limit header family from the
+// upstream's headers when the calling key has a weekly limit, on every entry
+// protocol: the key's own headers, which admission wrote, are its only
+// limits. Other headers pass. The execution paths call it on the headers they
+// return, and the error writers on msg.Addon.
+func (h *BaseAPIHandler) KeySpendUpstreamHeaders(ctx context.Context, src http.Header) http.Header {
+	if len(src) == 0 || h == nil || h.KeyPolicy == nil || ctx == nil || !h.KeyPolicy.HasWeeklyLimit(coreusage.APIKeyFromContext(ctx)) {
 		return src
 	}
+	return withoutLimitFamilies(src)
+}
+
+// KeySpendErrorAddon is KeySpendUpstreamHeaders for an error writer's msg.Addon.
+func (h *BaseAPIHandler) KeySpendErrorAddon(c *gin.Context, addon http.Header) http.Header {
+	if c == nil || c.Request == nil {
+		return addon
+	}
+	return h.KeySpendUpstreamHeaders(c.Request.Context(), addon)
+}
+
+func withoutLimitFamilies(src http.Header) http.Header {
 	out := make(http.Header, len(src))
 	for name, values := range src {
 		if keyspend.HeaderFamily(name) == keyspend.FamilyNone {
@@ -96,13 +137,19 @@ func WithoutAccountLimitHeaders(dst, src http.Header) http.Header {
 	return out
 }
 
-func hasLimitHeader(h http.Header) bool {
-	for name := range h {
-		if keyspend.HeaderFamily(name) != keyspend.FamilyNone {
-			return true
-		}
+// AdmitKeySpendTurn checks a Responses WebSocket turn that skips the
+// execution path, as a duplex follow-up does, against the key's weekly limit
+// with the turn's model, so a limit set while the socket is open applies to
+// its next turn. It returns the refusal to send instead of the turn.
+func (h *BaseAPIHandler) AdmitKeySpendTurn(ctx context.Context, model string, rawJSON []byte) *interfaces.ErrorMessage {
+	if h == nil || h.KeyPolicy == nil {
+		return nil
 	}
-	return false
+	if turnModel := strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "model").String()); turnModel != "" {
+		model = turnModel
+	}
+	providers := RegisteredModelProviders(model, withoutThinkingSuffix(model))
+	return h.KeyPolicy.AdmitSpend(coreusage.APIKeyFromContext(ctx), "openai-response", h.keySpendCallModels(ctx, providers, model, rawJSON))
 }
 
 // KeySpendWebsocketPayloads gives a Responses WebSocket client of a key with
@@ -123,10 +170,43 @@ func (h *BaseAPIHandler) KeySpendWebsocketPayloads(c *gin.Context, payloads [][]
 			continue
 		case "response.created":
 			out = append(out, keyspend.CodexRateLimitsEvent(standings))
+		case "error", "response.failed":
+			payload = withKeyLimitHeaders(payload, keyspend.Headers(keyspend.ClientCodex, standings))
 		}
 		out = append(out, payload)
 	}
 	return out
+}
+
+// withKeyLimitHeaders rewrites a forwarded error event's headers object: the
+// account's limit headers go, other headers stay and the key's are added.
+func withKeyLimitHeaders(payload []byte, key http.Header) []byte {
+	headers := ojson.GetBytesNoCopy(payload, "headers")
+	if !headers.IsObject() {
+		return payload
+	}
+	doc := ojson.NewDoc([]byte(`{}`))
+	headers.ForEach(func(name, value ojson.Result) bool {
+		if keyspend.HeaderFamily(name.String()) == keyspend.FamilyNone {
+			_ = doc.SetRawBytes(escapeJSONPath(name.String()), []byte(value.Raw))
+		}
+		return true
+	})
+	for name, values := range key {
+		if len(values) > 0 && name != "Content-Type" {
+			_ = doc.Set(escapeJSONPath(name), values[0])
+		}
+	}
+	out := ojson.NewDoc(payload)
+	if err := out.SetRawBytes("headers", doc.Bytes()); err != nil {
+		return payload
+	}
+	return out.Bytes()
+}
+
+// escapeJSONPath makes a header name one path element.
+func escapeJSONPath(name string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), ".", `\.`)
 }
 
 // KeySpendErrorMessage gives a Responses WebSocket error event of a key with a
@@ -139,10 +219,7 @@ func (h *BaseAPIHandler) KeySpendErrorMessage(c *gin.Context, errMsg *interfaces
 	if headers == nil {
 		return errMsg
 	}
-	addon := http.Header{}
-	for name, values := range WithoutAccountLimitHeaders(headers, errMsg.Addon) {
-		addon[name] = values
-	}
+	addon := withoutLimitFamilies(errMsg.Addon)
 	for name, values := range headers {
 		addon[name] = values
 	}

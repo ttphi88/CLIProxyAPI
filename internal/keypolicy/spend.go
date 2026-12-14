@@ -103,6 +103,13 @@ func (e *Enforcer) AdmitSpend(apiKey, entryProtocol string, billingModels []stri
 	}
 }
 
+// SpendUnavailable reports a key with a weekly limit whose spend CPA can't
+// count, because the meter or the price book is missing: its calls get 503.
+// A key without a limit is never unavailable.
+func (e *Enforcer) SpendUnavailable(apiKey string) bool {
+	return e.HasWeeklyLimit(apiKey) && e.meter.Prices() == nil
+}
+
 // HasWeeklyLimit reports whether the key's policy sets a weekly limit.
 func (e *Enforcer) HasWeeklyLimit(apiKey string) bool {
 	policy, ok, refusal := e.policyFor(apiKey)

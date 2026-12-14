@@ -461,7 +461,7 @@ func (s *Server) Start() error {
 //   - error: An error if the server fails to stop
 func (s *Server) Stop(ctx context.Context) error {
 	log.Debug("Stopping API server...")
-	defer s.stopKeyPolicy() // fork: client-key policy
+	defer s.stopKeyPolicy(ctx, s.keySpendDrainUntil()) // fork: client-key policy
 
 	if s.keepAliveEnabled {
 		select {
