@@ -86,7 +86,7 @@ func windowView(w keyspend.Window) *spendWindowView {
 	if w.ID == "" {
 		return nil
 	}
-	return &spendWindowView{WindowID: w.ID, StartedAt: w.StartedAt, ResetsAt: w.ResetsAt(keyspend.Weekly), SpentUSD: w.Spent.USD()}
+	return &spendWindowView{WindowID: w.ID, StartedAt: w.StartedAt.UTC(), ResetsAt: w.ResetsAt(keyspend.Weekly).UTC(), SpentUSD: w.Spent.USD()}
 }
 
 // usage lists every current client key with its weekly limit (its own or the

@@ -162,6 +162,10 @@ func (h *BaseAPIHandler) ExecuteImageStreamWithAuthManager(ctx context.Context, 
 }
 
 func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProtocol, responseProtocol, modelName, originalRequestedModel string, rawJSON []byte, alt, executorPluginID string, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
+	if errMsg := h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, nil, modelName, rawJSON)); errMsg != nil { // fork: key spend
+		data, errs := refusedStream(errMsg)
+		return data, nil, errs
+	}
 	grant := execOptions.homeLocalExecutor
 	if h.AuthManager != nil && h.AuthManager.HomeEnabled() && grant == nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
@@ -545,6 +549,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		errChan <- errMsg
 		close(errChan)
 		return nil, nil, errChan
+	}
+	if errMsg = h.admitKeySpend(ctx, entryProtocol, h.keySpendBillingModels(ctx, providers, normalizedModel, rawJSON)); errMsg != nil { // fork: key spend
+		data, errs := refusedStream(errMsg)
+		return data, nil, errs
 	}
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {

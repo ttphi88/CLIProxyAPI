@@ -105,6 +105,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		errMsg = h.keySpendError(c, errMsg) // fork: key spend
 		h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
 		if opts.suppressError != nil && opts.suppressError(errMsg) {
 			cancel(errMsg.Error)
@@ -243,6 +244,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			}
 
 			payloads := websocketJSONPayloadsFromChunk(chunk)
+			payloads = h.keySpendPayloads(c, payloads) // fork: key spend
 			sawCompletionEvent := false
 			for i := range payloads {
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()

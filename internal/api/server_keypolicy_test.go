@@ -47,6 +47,8 @@ var keyPolicyRoutes = map[string]routeDecision{
 	"POST /v1/completions":                          routeAllowed,
 	"POST /v1/messages":                             routeAllowed,
 	"POST /v1/messages/count_tokens":                routeAllowed,
+	"GET /api/oauth/usage":                          routeAllowed,
+	"GET /backend-api/wham/usage":                   routeAllowed,
 	"GET /v1/responses":                             routeAllowed, // Responses WebSocket: every turn runs the execution handlers
 	"POST /v1/responses":                            routeAllowed,
 	"POST /v1/responses/compact":                    routeAllowed, // ExecuteWithAuthManager

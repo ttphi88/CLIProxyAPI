@@ -6,37 +6,55 @@ package api
 import (
 	"context"
 	"net/http"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keypolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	log "github.com/sirupsen/logrus"
 )
 
 const keyPolicyEnforcerContextKey = "keypolicy.enforcer"
 
-// setupKeyPolicy opens the policy file named by CPA_KEY_POLICY_FILE and the
-// saved quota readings next to it, gives the execution handlers its enforcer
-// and makes the enforcer available to the auth middlewares of every route. It
-// starts the saver that keeps the accounts' quota readings across restarts;
-// Stop ends it with a final save. Without the variable it does nothing.
+// keySpendSaveEvery is how often the spend meter writes its snapshot.
+const keySpendSaveEvery = 30 * time.Second
+
+// setupKeyPolicy opens the policy file named by CPA_KEY_POLICY_FILE, the
+// saved quota readings and the spend meter next to it, gives the execution
+// handlers its enforcer and makes the enforcer available to the auth
+// middlewares of every route. It hands every usage record to the meter and
+// starts the savers that keep the accounts' quota readings and the keys'
+// spend across restarts; Stop ends them with a final save. Without the
+// variable it does nothing.
 func (s *Server) setupKeyPolicy() {
 	store := keypolicy.OpenStoreFromEnv()
 	if store == nil {
 		return
 	}
 	readings := keypolicy.OpenReadings(store.Path())
-	enforcer := keypolicy.NewEnforcer(store, readings)
-	if manager := s.handlers.AuthManager; manager != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() { defer close(done); readings.Run(ctx, manager.List, time.Minute) }()
-		s.stopKeyPolicyRun = func() { cancel(); <-done }
+	meter, errMeter := keyspend.Open(filepath.Join(filepath.Dir(store.Path()), keyspend.File))
+	if errMeter != nil {
+		log.WithError(errMeter).Error("key policy: the key usage file can't be opened; keys with a weekly limit get 503 until it can")
 	}
+	enforcer := keypolicy.NewEnforcer(store, readings).WithMeter(meter)
+	ctx, cancel := context.WithCancel(context.Background())
+	var running sync.WaitGroup
+	if manager := s.handlers.AuthManager; manager != nil {
+		running.Go(func() { readings.Run(ctx, manager.List, time.Minute) })
+	}
+	detach := func() {}
+	if meter != nil {
+		detach = coreusage.DefaultManager().SetAccountingSink(meter.HandleUsage)
+		running.Go(func() { meter.Run(ctx, keySpendSaveEvery) })
+	}
+	s.stopKeyPolicyRun = func() { detach(); cancel(); running.Wait() }
 	s.keyPolicyStore = store
 	s.keyPolicyReadings = readings
 	s.handlers.KeyPolicy = enforcer
@@ -46,8 +64,8 @@ func (s *Server) setupKeyPolicy() {
 	})
 }
 
-// stopKeyPolicy stops the quota readings saver after its final save. It is
-// safe to call more than once.
+// stopKeyPolicy stops the quota readings and spend savers after their final
+// saves. It is safe to call more than once.
 func (s *Server) stopKeyPolicy() {
 	if s.stopKeyPolicyRun != nil {
 		s.stopKeyPolicyRun()
@@ -149,11 +167,30 @@ func (s *Server) registerKeyPolicyRoutes(group *gin.RouterGroup) {
 		Keys:     s.mgmt,
 		ModelIDs: registryModelIDs,
 		Readings: s.keyPolicyReadings,
+		Meter:    s.handlers.KeyPolicy.Meter(),
 	}
 	if manager := s.handlers.AuthManager; manager != nil {
 		api.Accounts = manager.List
 	}
 	api.RegisterRoutes(group)
+}
+
+// registerKeySpendRoutes adds the calling key's own usage endpoints in
+// Claude's and Codex's shapes when key policies are on. A key without a
+// weekly limit gets null windows.
+func (s *Server) registerKeySpendRoutes() {
+	enforcer := s.handlers.KeyPolicy
+	if enforcer == nil {
+		return
+	}
+	usage := func(shape func([]keyspend.Standing) []byte) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			c.Data(http.StatusOK, "application/json", shape(enforcer.SpendStandings(coreusage.APIKeyFromContext(c.Request.Context()))))
+		}
+	}
+	auth := AuthMiddleware(s.accessManager)
+	s.engine.GET("/api/oauth/usage", auth, usage(keyspend.ClaudeUsage))
+	s.engine.GET("/backend-api/wham/usage", auth, usage(keyspend.CodexUsage))
 }
 
 func registryModelIDs() []string {
