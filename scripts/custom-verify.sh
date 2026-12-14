@@ -10,9 +10,14 @@
 #          gets its own WS row, and each call leaves a calls row. Then start a second proxy with
 #          CPA_KEY_POLICY_FILE set and check client-key policies: model lists,
 #          quota reserves (also across a restart), route refusals, key lifecycle
-#          and a missing policy file. Then start a third proxy with
-#          CPA_RESPONSES_WS_IDLE_TIMEOUT=2s and check that it closes silent
-#          Responses WebSockets, and only those. Last, generate the synthetic
+#          and a missing policy file. Then a spend proxy (key policies,
+#          passthrough-headers on, Codex and Claude mock accounts) checks
+#          weekly spend limits: the price push, the key's limit headers in
+#          place of the account's, Claude and Codex refusals at the limit over
+#          HTTP and WebSocket, unpriced models, both usage endpoints, reset,
+#          rotation, a restart and the schema 1 and 2 rules. Then start a
+#          proxy with CPA_RESPONSES_WS_IDLE_TIMEOUT=2s and check that it closes
+#          silent Responses WebSockets, and only those. Last, generate the synthetic
 #          fixture into a read-only folder and check reqlog-api on it: docs,
 #          the SQL guard, row caps, thread turns and stored parts, that it
 #          wrote nothing, and that it refuses the old key file. No accounts or
@@ -37,6 +42,11 @@ KP_GUEST=verify-kp-guest         # kp-model-x only
 KP_RESERVE=verify-kp-reserve     # both models, 20% weekly reserve
 KP_ROT_OLD=verify-kp-rotate-old  # created, rotated and deleted through management
 KP_ROT_NEW=verify-kp-rotate-new
+KS_OWNER=verify-ks-owner         # spend proxy: no policy
+KS_PLAIN=verify-ks-plain         # a policy without weekly_limit
+KS_CAP=verify-ks-cap             # weekly_limit $0.10; each mock call costs $0.026
+KS_CAP2=verify-ks-cap2           # weekly_limit $10, for the unpriced models
+KS_CAP_NEW=verify-ks-cap-new     # KS_CAP rotated
 API_TZ=Asia/Bangkok              # east of UTC: a local day differs from the UTC day
 failures=0
 pids=()
@@ -45,7 +55,7 @@ main() {
   local mode=${1:-all}
   case $mode in
     check | smoke | all) ;;
-    -h | --help) sed -n '2,22p' "$0"; return 0 ;;
+    -h | --help) sed -n '2,28p' "$0"; return 0 ;;
     *) die "Unknown mode $mode. Use check, smoke or all." ;;
   esac
   cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -114,7 +124,9 @@ check() {
     internal/logging/request_logger_sqlite_ws.go internal/logging/request_logger_sqlite_ws_test.go
     internal/logging/request_logger_sqlite_calls.go internal/logging/request_logger_sqlite_calls_test.go
     internal/api/request_log_calls.go internal/api/request_log_calls_test.go sdk/cliproxy/usage/session_ids.go
-    sdk/cliproxy/usage/session_ids_test.go internal/redisqueue/plugin.go internal/reqlogapi cmd/reqlog-api)
+    sdk/cliproxy/usage/session_ids_test.go internal/redisqueue/plugin.go internal/reqlogapi cmd/reqlog-api
+    internal/keyspend sdk/cliproxy/usage/accounting_sink.go sdk/cliproxy/usage/accounting_sink_test.go
+    sdk/api/handlers/key_spend.go sdk/api/handlers/openai/openai_responses_websocket_keyspend.go)
   gofmt_clean() {
     local bad
     bad=$(gofmt -l "${fork[@]}")
@@ -123,9 +135,9 @@ check() {
   export CGO_ENABLED=1
   step "gofmt on the fork's code" gofmt_clean
   step "go vet on the fork's packages" go vet ./internal/reqlogdb/ ./cmd/reqlog/ ./scripts/verify/... ./internal/keypolicy/ \
-    ./internal/reqlogapi/... ./cmd/reqlog-api/
+    ./internal/reqlogapi/... ./cmd/reqlog-api/ ./internal/keyspend/
   step "go test reqlogdb, logging, api" go test -skip "$FLAKY" ./internal/reqlogdb/ ./internal/logging/ ./internal/api/...
-  step "go test keypolicy, handlers, auth key reserve" go_test_keypolicy
+  step "go test keypolicy, keyspend, handlers, auth key reserve" go_test_keypolicy
   step "go test Responses WebSocket idle close" go test -run IdleClose ./sdk/api/handlers/openai/
   step "go test calls, session rule, Redis feed, reqlog-api, reqlog backfill" \
     go test ./internal/reqlogapi/... ./sdk/cliproxy/usage/ ./internal/redisqueue/ ./cmd/reqlog/
@@ -133,7 +145,7 @@ check() {
 }
 
 go_test_keypolicy() {
-  go test ./internal/keypolicy/ ./sdk/api/handlers/ && go test -run KeyReserve ./sdk/cliproxy/auth/
+  go test ./internal/keypolicy/ ./internal/keyspend/ ./sdk/api/handlers/ && go test -run KeyReserve ./sdk/cliproxy/auth/
 }
 
 # expect <description> <command...>: a smoke assertion.
@@ -296,6 +308,7 @@ EOF
   smoke_wslog "$bin" "$run" "$model"
   smoke_idle "$bin" "$run" "$model"
   smoke_keypolicy "$bin" "$run/kp" "$(cat "$run/mock.port")"
+  smoke_keyspend "$bin" "$run/ks" "$(cat "$run/mock.port")"
   smoke_api "$bin" "$run/api"
 }
 
@@ -781,6 +794,452 @@ EOF
   # 8. With every client key deleted, CPA authenticates nobody; with key
   # policies on, a request without a key is refused instead of let through.
   expect "after management deletes every client key, a request without a key gets 401 no_client_keys" kp_no_keys_left
+}
+
+# Weekly spend limits: a proxy with CPA_KEY_POLICY_FILE and passthrough-headers
+# on. Mock account ksa (Codex) serves kp-model-x, -y and -z, priced as their
+# upstream names kp-upstream-x (yes), -y (no) and -z (no, though the alias
+# kp-model-z is); Claude accounts ksc1 and ksc2 serve kp-claude. Every mock
+# call reports 12 input and 7 output tokens: $0.026 at $1000/M in, $2000/M out.
+smoke_keyspend() {
+  KS_BIN=$1 KS_DIR=$2 MOCK=$3
+  mkdir -p "$KS_DIR/auths"
+  KS_PORT=$(free_port) || die "No free local port found for the spend proxy."
+  cat >"$KS_DIR/config.yaml" <<EOF
+config-version: 8
+server:
+  host: "127.0.0.1"
+  port: $KS_PORT
+access:
+  api-keys:
+    - "$KS_OWNER"
+oauth:
+  auth-dir: "$KS_DIR/auths"
+observability:
+  logs:
+    request-log: false
+    logging-to-file: false
+requests:
+  passthrough-headers: true
+api-keys:
+  codex:
+    - name: verify-ks-a
+      base-url: "http://127.0.0.1:$MOCK/ksa/v1"
+      keys:
+        - api-key: "$UPSTREAM_KEY-ksa"
+      models:
+        - name: kp-upstream-x
+          alias: kp-model-x
+        - name: kp-upstream-y
+          alias: kp-model-y
+        - name: kp-upstream-z
+          alias: kp-model-z
+  claude:
+    - name: verify-ks-c1
+      prefix: ksc1
+      base-url: "http://127.0.0.1:$MOCK/ksc1"
+      keys:
+        - api-key: "$UPSTREAM_KEY-ksc1"
+      models:
+        - name: kp-claude
+          alias: kp-claude
+    - name: verify-ks-c2
+      prefix: ksc2
+      base-url: "http://127.0.0.1:$MOCK/ksc2"
+      keys:
+        - api-key: "$UPSTREAM_KEY-ksc2"
+      models:
+        - name: kp-claude
+          alias: kp-claude
+EOF
+  printf '%s\n' '{"schema":1,"keys":{}}' >"$KS_DIR/key-policies.json"
+  if ! { ks_start && test "$(ks_call ready "$KS_OWNER" GET /v1/models)" = 200; }; then
+    echo "FAIL smoke: spend proxy ready (see $SHOW/run/ks/cpa.log)"
+    failures=$((failures + 1))
+    return
+  fi
+  echo "PASS smoke: spend proxy ready on port $KS_PORT"
+  local cap cap_new
+  cap=$(sha256_hex "$KS_CAP")
+  cap_new=$(sha256_hex "$KS_CAP_NEW")
+
+  expect "spend: a schema 1 policy file loads, and a key without weekly_limit is written back as schema 1" ks_schema1
+  expect "spend: PUT /v0/management/key-policies/prices installs a book, GET returns its version, and a repeated PUT is a no-op" ks_prices
+  expect "spend: keys with weekly_limit are created and the file is written as schema 2" ks_create_capped
+  expect "spend: GET /v0/management/key-policies/usage lists the capped key with its limit and no window" \
+    ks_usage_is "$cap" weekly_limit_usd 0.1 weekly ''
+  expect "spend: count_tokens answers 200 and opens no window" ks_count_free "$cap"
+
+  curl -s -X POST "http://127.0.0.1:$MOCK/_mock/quota?account=ksa&used=85&reset_at=$(($(date +%s) + 3 * 86400))" >/dev/null
+  expect "spend: a capped key's /v1/responses call carries x-codex-secondary-* with the key's 0% and no x-codex-primary-*, though the account sends them" \
+    ks_codex_headers r1 0
+  expect "spend: a capped key's Claude call carries anthropic-ratelimit-unified-7d-* with the key's 0.26 and its window's reset" ks_claude_headers
+  expect "spend: over the Responses WebSocket a capped key gets the key's codex.rate_limits event (52%, secondary) and not the account's" ks_ws_event
+  expect "spend: passthrough on, a key without a limit sees the account's x-codex-primary-* headers" ks_owner_account_headers
+  expect "spend: passthrough on, on an upstream 429 a key without a limit sees the account's anthropic-ratelimit-unified-5h-*, and a capped key only its own values" \
+    ks_upstream_refusal
+  expect "spend: a capped key's next /v1/responses call carries x-codex-secondary-used-percent 78 and reaches the limit" ks_codex_headers r2 78
+
+  local before after
+  before=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  expect "spend: at the limit, a Claude call gets 429 rate_limit_error with Retry-After at the window's reset" ks_claude_refused
+  expect "spend: at the limit, /v1/responses gets 429 usage_limit_reached with resets_at and limit_window_minutes 10080" ks_codex_refused
+  expect "spend: at the limit, count_tokens is refused" ks_count_refused
+  expect "spend: at the limit, a Responses WebSocket turn gets the usage_limit_reached error event with the key's headers" ks_ws_refused
+  after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  expect "spend: the mock upstream received no request for the refused calls (count $before before, $after after)" test "$before" = "$after"
+  expect "spend: GET /api/oauth/usage answers five_hour null and the key's seven_day" ks_claude_usage
+  expect "spend: GET /backend-api/wham/usage answers plan_type team, primary_window null and the key's secondary_window" ks_codex_usage
+
+  expect "spend: a capped key gets 403 model_not_priced before any upstream request for an unpriced model, and for an alias whose upstream model is unpriced" \
+    ks_unpriced
+
+  KS_WINDOW='' KS_RESETS='' KS_SPENT=''
+  ks_window_of "$cap" >/dev/null
+  expect "spend: rotating the capped key moves its open window: the new key reports the same spend and reset time" ks_rotation "$cap" "$cap_new"
+  ks_stop
+  if ! ks_start; then
+    echo "FAIL smoke: spend proxy restarts after SIGTERM (see $SHOW/run/ks/cpa.log)"
+    failures=$((failures + 1))
+    return
+  fi
+  expect "spend: after a graceful stop and restart, the key's window, spend and reset time are unchanged" ks_same_window "$cap_new"
+  expect "spend: a reset with the current expected_window_id answers 204, its retry after a new call opened a new window answers 204 and keeps that window's spend, and a stale ID answers 409" \
+    ks_reset "$cap_new"
+
+  ks_stop
+  sed 's/"schema": 2/"schema": 1/' "$KS_DIR/key-policies.json" >"$KS_DIR/key-policies.tmp" && mv "$KS_DIR/key-policies.tmp" "$KS_DIR/key-policies.json"
+  if ! ks_start; then
+    echo "FAIL smoke: spend proxy starts with a schema 1 file that sets weekly_limit (see $SHOW/run/ks/cpa.log)"
+    failures=$((failures + 1))
+    return
+  fi
+  expect "spend: a schema 1 policy file that sets weekly_limit is refused (store broken, keys get 503)" ks_schema1_refused
+}
+
+ks_start() {
+  (cd "$KS_DIR" && CPA_KEY_POLICY_FILE="$KS_DIR/key-policies.json" MANAGEMENT_PASSWORD="$MGMT_KEY" \
+    exec "$KS_BIN/cpa" --config "$KS_DIR/config.yaml" >>"$KS_DIR/cpa.log" 2>&1) &
+  KS_PID=$!
+  pids+=("$KS_PID")
+  local i
+  for i in $(seq 1 60); do
+    [[ $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$KS_PORT/healthz" || true) == 200 ]] && return 0
+    kill -0 "$KS_PID" 2>/dev/null || return 1
+    sleep 1
+  done
+  return 1
+}
+
+ks_stop() {
+  kill "$KS_PID" 2>/dev/null || true
+  wait "$KS_PID" 2>/dev/null || true
+}
+
+# ks_call <name> <key> <method> <path> [body]: call the spend proxy with a
+# client key, save ks-<name>.out and .headers, print the status.
+ks_call() {
+  local args=(-sS -o "$OUT/ks-$1.out" -D "$OUT/ks-$1.headers" -w '%{http_code}' -X "$3" -H "Authorization: Bearer $2")
+  [[ -z ${5:-} ]] || args+=(-H 'Content-Type: application/json' --data-binary "$5")
+  curl "${args[@]}" "http://127.0.0.1:$KS_PORT$4"
+}
+
+# ks_mgmt <name> <method> <path> [body]: call /v0/management, save ks-<name>.out, print the status.
+ks_mgmt() {
+  local args=(-sS -o "$OUT/ks-$1.out" -w '%{http_code}' -X "$2" -H "Authorization: Bearer $MGMT_KEY")
+  [[ -z ${4:-} ]] || args+=(-H 'Content-Type: application/json' --data-binary "$4")
+  curl "${args[@]}" "http://127.0.0.1:$KS_PORT/v0/management$3"
+}
+
+# ks_header <name> <header>: the response header's value, case-insensitive.
+ks_header() { awk -v h="$(tr '[:upper:]' '[:lower:]' <<<"$2")" -F': ' 'tolower($1) == h {sub(/\r$/, "", $2); print $2}' "$OUT/ks-$1.headers"; }
+
+ks_j() { "$KS_BIN/jget" "$OUT/ks-$1.out" "$2"; }
+
+ks_responses() { ks_call "$1" "$2" POST /v1/responses '{"model":"'"$3"'","input":"'"${4:-spend smoke}"'"}'; }
+
+ks_messages() {
+  ks_call "$1" "$2" POST /v1/messages '{"model":"'"$3"'","max_tokens":32,"messages":[{"role":"user","content":"'"${4:-spend smoke}"'"}]}'
+}
+
+ks_policy() {
+  local hash=$1 expected=$2 policy=$3 code
+  code=$(ks_mgmt policy PUT "/key-policies/$hash" '{"expected_revision":'"$expected"',"policy":'"$policy"'}')
+  echo "PUT policy $hash: $code $(cat "$OUT/ks-policy.out")"
+  [[ $code == 200 ]]
+}
+
+ks_create_key() {
+  local code
+  code=$(ks_mgmt create POST /key-policies/keys '{"key":"'"$1"'","policy":'"$2"'}')
+  echo "create $1: $code $(cat "$OUT/ks-create.out")"
+  [[ $code == 200 ]]
+}
+
+ks_schema1() {
+  local code
+  code=$(ks_mgmt doc GET /key-policies)
+  echo "GET /key-policies: $code $(cat "$OUT/ks-doc.out")"
+  [[ $code == 200 && $(ks_j doc status) == '"ok"' ]] || return 1
+  ks_create_key "$KS_PLAIN" '{"models":{"mode":"all"}}' || return 1
+  grep -q "\"$(sha256_hex "$KS_PLAIN")\"" "$KS_DIR/key-policies.json" && grep -q '"schema": 1,' "$KS_DIR/key-policies.json"
+}
+
+KS_BOOK='{"version":"ks-v1","models":{"kp-upstream-x":{"usd_per_1m":{"input":1000,"output":2000,"cache_read":0,"cache_write":0}},"kp-model-z":{"usd_per_1m":{"input":1000,"output":2000,"cache_read":0,"cache_write":0}},"kp-claude":{"usd_per_1m":{"input":1000,"output":2000,"cache_read":0,"cache_write":0}},"gpt-image-2":{"usd_per_1m":{"input":5,"output":40,"cache_read":0,"cache_write":0}}}}'
+
+ks_prices() {
+  local code first
+  code=$(ks_mgmt prices GET /key-policies/prices)
+  echo "GET before: $code $(cat "$OUT/ks-prices.out")"
+  [[ $code == 200 && $(ks_j prices version) == '""' ]] || return 1
+  code=$(ks_mgmt prices PUT /key-policies/prices "$KS_BOOK")
+  echo "PUT: $code $(cat "$OUT/ks-prices.out")"
+  [[ $code == 200 && $(ks_j prices version) == '"ks-v1"' && $(ks_j prices models) == 4 ]] || return 1
+  first=$(ks_j prices received_at)
+  code=$(ks_mgmt prices GET /key-policies/prices)
+  echo "GET: $code $(cat "$OUT/ks-prices.out")"
+  [[ $code == 200 && $(ks_j prices version) == '"ks-v1"' && $(ks_j prices received_at) == "$first" ]] || return 1
+  sleep 1
+  code=$(ks_mgmt prices PUT /key-policies/prices "$KS_BOOK")
+  echo "PUT again: $code $(cat "$OUT/ks-prices.out")"
+  [[ $code == 200 && $(ks_j prices received_at) == "$first" ]]
+}
+
+ks_create_capped() {
+  ks_create_key "$KS_CAP" '{"models":{"mode":"all"},"weekly_limit":{"usd":0.1}}' &&
+    ks_create_key "$KS_CAP2" '{"models":{"mode":"all"},"weekly_limit":{"usd":10}}' &&
+    grep -q '"schema": 2,' "$KS_DIR/key-policies.json"
+}
+
+# ks_usage_is <hash> <field> <want> [<field> <want>]...: fields of the key's
+# entry in GET /key-policies/usage; an empty want means null.
+ks_usage_is() {
+  local hash=$1 code got want
+  shift
+  code=$(ks_mgmt usage GET /key-policies/usage)
+  echo "GET usage: $code $(cat "$OUT/ks-usage.out")"
+  [[ $code == 200 ]] || return 1
+  while (($#)); do
+    got=$(ks_j usage "keys.$hash.$1")
+    want=${2:-null}
+    echo "keys.$hash.$1 = $got, want $want"
+    [[ $got == "$want" ]] || return 1
+    shift 2
+  done
+}
+
+# ks_window_of <hash>: set KS_WINDOW, KS_RESETS and KS_SPENT from the key's window.
+ks_window_of() {
+  ks_usage_is "$1" || return 1
+  KS_WINDOW=$(ks_j usage "keys.$1.weekly.window_id")
+  KS_RESETS=$(ks_j usage "keys.$1.weekly.resets_at")
+  KS_SPENT=$(ks_j usage "keys.$1.weekly.spent_usd")
+  echo "window $KS_WINDOW resets $KS_RESETS spent $KS_SPENT"
+  [[ -n $KS_WINDOW && $KS_WINDOW != null ]]
+}
+
+ks_count_free() {
+  local code
+  code=$(ks_call count "$KS_CAP" POST /v1/messages/count_tokens '{"model":"kp-model-x","messages":[{"role":"user","content":"count me"}]}')
+  echo "count_tokens: $code $(cat "$OUT/ks-count.out")"
+  [[ $code == 200 ]] && ks_usage_is "$1" weekly ''
+}
+
+# ks_wham <name> <key>: GET /backend-api/wham/usage; the key's window reset (unix) is ks-<name>.out's secondary_window.reset_at.
+ks_reset_at() {
+  [[ $(ks_call wham "$KS_CAP" GET /backend-api/wham/usage) == 200 ]] || return 1
+  ks_j wham rate_limit.secondary_window.reset_at
+}
+
+# ks_codex_headers <name> <used percent>: a capped key's 200 on /v1/responses
+# with the key's secondary window and no primary slot.
+ks_codex_headers() {
+  local code reset
+  code=$(ks_responses "$1" "$KS_CAP" kp-model-x)
+  reset=$(ks_reset_at)
+  echo "status $code; headers:"; grep -i 'x-codex' "$OUT/ks-$1.headers"
+  [[ $code == 200 && $(ks_header "$1" X-Codex-Secondary-Used-Percent) == "$2" &&
+    $(ks_header "$1" X-Codex-Secondary-Window-Minutes) == 10080 && $(ks_header "$1" X-Codex-Secondary-Reset-At) == "$reset" ]] || return 1
+  if grep -qi '^x-codex-primary' "$OUT/ks-$1.headers"; then echo "the primary slot is set"; return 1; fi
+}
+
+ks_claude_headers() {
+  local code reset
+  code=$(ks_messages m1 "$KS_CAP" kp-model-x)
+  reset=$(ks_reset_at)
+  echo "status $code; headers:"; grep -i 'ratelimit\|x-codex' "$OUT/ks-m1.headers"
+  [[ $code == 200 && $(ks_header m1 Anthropic-Ratelimit-Unified-7d-Utilization) == 0.26 &&
+    $(ks_header m1 Anthropic-Ratelimit-Unified-7d-Status) == allowed &&
+    $(ks_header m1 Anthropic-Ratelimit-Unified-Status) == allowed &&
+    $(ks_header m1 Anthropic-Ratelimit-Unified-Representative-Claim) == seven_day &&
+    $(ks_header m1 Anthropic-Ratelimit-Unified-7d-Reset) == "$reset" ]] || return 1
+  if grep -qi '^x-codex-primary' "$OUT/ks-m1.headers"; then echo "the account's Codex headers reached a capped key"; return 1; fi
+}
+
+# ks_ws_event: the turn's codex.rate_limits events are exactly the key's one.
+ks_ws_event() {
+  local dir=$OUT/ks-ws-ok events reset
+  mkdir -p "$dir"
+  "$KS_BIN/wsclient" -url "ws://127.0.0.1:$KS_PORT/v1/responses" -key "$KS_CAP" -model kp-model-x -turns 1 -expect none -frames "$dir" || return 1
+  events=$(grep '"type":"codex.rate_limits"' "$dir/received.jsonl" || true)
+  reset=$(ks_reset_at)
+  echo "codex.rate_limits events: $events (window reset $reset)"
+  [[ $(grep -c . <<<"$events") == 1 ]] &&
+    grep -q '"primary":null,"secondary":{"used_percent":52,"window_minutes":10080,' <<<"$events" &&
+    grep -q "\"reset_at\":$reset}" <<<"$events" && grep -q '"plan_type":"team"' <<<"$events"
+}
+
+ks_owner_account_headers() {
+  local code
+  code=$(ks_responses owner "$KS_OWNER" kp-model-x)
+  echo "status $code; headers:"; grep -i 'x-codex' "$OUT/ks-owner.headers"
+  [[ $code == 200 && $(ks_header owner X-Codex-Primary-Used-Percent) == 85 ]] && ! grep -qi '^x-codex-secondary' "$OUT/ks-owner.headers"
+}
+
+# ks_upstream_refusal: Claude accounts answer verify-limit with 429 and their
+# own 5h and 7d headers; the owner key goes to ksc2, the capped key to ksc1.
+ks_upstream_refusal() {
+  local code reset
+  code=$(ks_messages lim-owner "$KS_OWNER" ksc2/kp-claude verify-limit)
+  echo "owner: $code"; grep -i ratelimit "$OUT/ks-lim-owner.headers"
+  [[ $code == 429 && $(ks_header lim-owner Anthropic-Ratelimit-Unified-5h-Utilization) == 1.0 &&
+    $(ks_header lim-owner Anthropic-Ratelimit-Unified-7d-Utilization) == 0.97 ]] || return 1
+  code=$(ks_messages lim-cap "$KS_CAP" ksc1/kp-claude verify-limit)
+  reset=$(ks_reset_at)
+  echo "capped: $code"; grep -i ratelimit "$OUT/ks-lim-cap.headers"
+  [[ $code == 429 ]] && grep -q 'mock account limit' "$OUT/ks-lim-cap.out" &&
+    [[ $(ks_header lim-cap Anthropic-Ratelimit-Unified-7d-Utilization) == 0.78 &&
+      $(ks_header lim-cap Anthropic-Ratelimit-Unified-Representative-Claim) == seven_day &&
+      $(ks_header lim-cap Anthropic-Ratelimit-Unified-7d-Reset) == "$reset" ]] || return 1
+  if grep -qi '^anthropic-ratelimit-unified-5h' "$OUT/ks-lim-cap.headers"; then echo "the account's 5h headers reached a capped key"; return 1; fi
+}
+
+# ks_retry_after_ok <name> <unix reset>: Retry-After points at the reset (within 30 s).
+ks_retry_after_ok() {
+  local ra want
+  ra=$(ks_header "$1" Retry-After)
+  want=$(($2 - $(date +%s)))
+  echo "Retry-After $ra, want about $want"
+  [[ -n $ra ]] && ((ra >= want - 30 && ra <= want + 30))
+}
+
+ks_claude_refused() {
+  local code reset
+  code=$(ks_messages m2 "$KS_CAP" kp-model-x)
+  reset=$(ks_reset_at)
+  echo "status $code body $(cat "$OUT/ks-m2.out")"; grep -i 'ratelimit\|retry' "$OUT/ks-m2.headers"
+  [[ $code == 429 && $(ks_j m2 type) == '"error"' && $(ks_j m2 error.type) == '"rate_limit_error"' &&
+    $(ks_header m2 Anthropic-Ratelimit-Unified-7d-Status) == rejected ]] && ks_retry_after_ok m2 "$reset"
+}
+
+ks_codex_refused() {
+  local code reset
+  code=$(ks_responses r3 "$KS_CAP" kp-model-x)
+  reset=$(ks_reset_at)
+  echo "status $code body $(cat "$OUT/ks-r3.out")"
+  [[ $code == 429 && $(ks_j r3 error.type) == '"usage_limit_reached"' && $(ks_j r3 error.resets_at) == "$reset" &&
+    $(ks_j r3 error.limit_window_minutes) == 10080 && $(ks_header r3 X-Codex-Secondary-Used-Percent) == 104 ]] && ks_retry_after_ok r3 "$reset"
+}
+
+ks_count_refused() {
+  local code
+  code=$(ks_call count2 "$KS_CAP" POST /v1/messages/count_tokens '{"model":"kp-model-x","messages":[{"role":"user","content":"count me"}]}')
+  echo "count_tokens: $code $(cat "$OUT/ks-count2.out")"
+  [[ $code == 429 && $(ks_j count2 error.type) == '"rate_limit_error"' ]]
+}
+
+ks_ws_refused() {
+  local dir=$OUT/ks-ws-refused event reset
+  mkdir -p "$dir"
+  "$KS_BIN/wsclient" -url "ws://127.0.0.1:$KS_PORT/v1/responses" -key "$KS_CAP" -model kp-model-x -turns 1 -error-turn 1 -expect none -frames "$dir" || return 1
+  event=$(grep '"type":"error"' "$dir/received.jsonl" | head -n 1)
+  reset=$(ks_reset_at)
+  echo "error event: $event"
+  printf '%s' "$event" >"$OUT/ks-ws-error.out"
+  [[ $(ks_j ws-error status) == 429 && $(ks_j ws-error error.type) == '"usage_limit_reached"' &&
+    $(ks_j ws-error error.resets_at) == "$reset" && $(ks_j ws-error error.limit_window_minutes) == 10080 &&
+    $(ks_j ws-error headers.X-Codex-Secondary-Used-Percent) == '"104"' ]]
+}
+
+ks_claude_usage() {
+  local code
+  code=$(ks_call oauth "$KS_CAP" GET /api/oauth/usage)
+  echo "status $code body $(cat "$OUT/ks-oauth.out")"
+  ks_usage_is "$(sha256_hex "$KS_CAP")" >/dev/null || return 1
+  [[ $code == 200 && $(ks_j oauth five_hour) == null && $(ks_j oauth seven_day.utilization) == 104 ]] &&
+    [[ $(ks_j oauth seven_day.resets_at | cut -c2-20) == $(ks_j usage "keys.$(sha256_hex "$KS_CAP").weekly.resets_at" | cut -c2-20) ]]
+}
+
+ks_codex_usage() {
+  local code
+  code=$(ks_call wham2 "$KS_CAP" GET /backend-api/wham/usage)
+  echo "status $code body $(cat "$OUT/ks-wham2.out")"
+  [[ $code == 200 && $(ks_j wham2 plan_type) == '"team"' && $(ks_j wham2 rate_limit.primary_window) == null &&
+    $(ks_j wham2 rate_limit.secondary_window.used_percent) == 104 && $(ks_j wham2 rate_limit.secondary_window.limit_window_seconds) == 604800 &&
+    $(ks_j wham2 rate_limit.limit_reached) == true ]] &&
+    (($(ks_j wham2 rate_limit.secondary_window.reset_at) > $(date +%s) + 6 * 86400))
+}
+
+# ks_unpriced: the same key gets 200 on the priced kp-model-x, then 403 on
+# kp-model-y and kp-model-z (whose alias name alone is priced) with no request
+# reaching the mock upstream.
+ks_unpriced() {
+  local code model before after
+  code=$(ks_responses ok2 "$KS_CAP2" kp-model-x)
+  echo "kp-model-x (priced): $code"
+  [[ $code == 200 ]] || return 1
+  before=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  for model in kp-model-y kp-model-z; do
+    code=$(ks_responses "np-$model" "$KS_CAP2" "$model")
+    echo "$model: $code $(cat "$OUT/ks-np-$model.out")"
+    [[ $code == 403 && $(ks_j "np-$model" error.code) == '"model_not_priced"' ]] || return 1
+    grep -q "kp-upstream-${model#kp-model-}" "$OUT/ks-np-$model.out" || return 1
+  done
+  after=$(curl -s "http://127.0.0.1:$MOCK/_mock/requests")
+  echo "mock request count $before before, $after after"
+  test "$before" = "$after"
+}
+
+ks_rotation() {
+  local code
+  code=$(ks_mgmt rotate POST "/key-policies/keys/$1/rotate" '{"new_key":"'"$KS_CAP_NEW"'"}')
+  echo "rotate: $code $(cat "$OUT/ks-rotate.out")"
+  [[ $code == 200 ]] || return 1
+  ks_same_window "$2" || return 1
+  if [[ $(ks_j usage "keys.$1") != "" ]]; then echo "the old key still has a window"; return 1; fi
+}
+
+# ks_same_window <hash>: the key's window is KS_WINDOW with KS_RESETS and KS_SPENT.
+ks_same_window() {
+  ks_usage_is "$1" weekly.window_id "$KS_WINDOW" weekly.resets_at "$KS_RESETS" weekly.spent_usd "$KS_SPENT"
+}
+
+ks_reset() {
+  local hash=$1 first code
+  ks_window_of "$hash" || return 1
+  first=$KS_WINDOW
+  code=$(ks_mgmt reset POST "/key-policies/$hash/usage/reset" '{"expected_window_id":'"$first"'}')
+  echo "reset: $code $(cat "$OUT/ks-reset.out")"
+  [[ $code == 204 ]] && ks_usage_is "$hash" weekly '' || return 1
+  code=$(ks_responses r4 "$KS_CAP_NEW" kp-model-x)
+  echo "a call after the reset: $code"
+  [[ $code == 200 ]] && ks_window_of "$hash" && [[ $KS_WINDOW != "$first" && $KS_SPENT == 0.026 ]] || return 1
+  code=$(ks_mgmt reset POST "/key-policies/$hash/usage/reset" '{"expected_window_id":'"$first"'}')
+  echo "retried reset: $code $(cat "$OUT/ks-reset.out")"
+  [[ $code == 204 ]] && ks_same_window "$hash" || return 1
+  code=$(ks_mgmt reset POST "/key-policies/$hash/usage/reset" '{"expected_window_id":"stale-window-id"}')
+  echo "stale reset: $code $(cat "$OUT/ks-reset.out")"
+  [[ $code == 409 && $(ks_j reset error) == '"spend_window_changed"' ]] && ks_same_window "$hash"
+}
+
+ks_schema1_refused() {
+  local code
+  code=$(ks_mgmt doc GET /key-policies)
+  echo "GET /key-policies: $code $(cat "$OUT/ks-doc.out")"
+  [[ $code == 200 && $(ks_j doc status) == '"broken"' ]] && grep -q 'weekly_limit needs schema 2' "$OUT/ks-doc.out" || return 1
+  code=$(ks_responses broken "$KS_CAP_NEW" kp-model-x)
+  echo "a key's request: $code $(cat "$OUT/ks-broken.out")"
+  [[ $code == 503 ]]
 }
 
 # idle_setting_logged <bin> <dir>: the idle proxy's log has exactly one

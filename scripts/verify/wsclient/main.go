@@ -14,9 +14,12 @@
 // and runs one more turn to show the socket still works; with -expect none, it
 // closes the socket with code 1000 right after the last turn.
 //
-// -frames DIR saves each frame it sends as DIR/turn-N.json. With -fail-turn N,
+// -frames DIR saves each frame it sends as DIR/turn-N.json, and each frame it
+// receives during a turn as a line of DIR/received.jsonl. With -fail-turn N,
 // turn N's user text is "verify-fail", which the mock upstream answers with
 // HTTP 400; that turn passes on an error event and fails on response.completed.
+// -error-turn N expects the same of turn N without asking the mock to fail,
+// for a turn the proxy itself refuses.
 package main
 
 import (
@@ -53,11 +56,12 @@ func main() {
 	expect := flag.String("expect", "close", "close, open or none")
 	frames := flag.String("frames", "", "save each sent frame as turn-N.json in this folder")
 	failTurn := flag.Int("fail-turn", 0, "this turn asks the mock upstream for a 400 and expects an error event")
+	errorTurn := flag.Int("error-turn", 0, "this turn expects an error event from the proxy")
 	minWait := flag.Duration("min", 0, "with -expect close: earliest accepted close after the last turn")
 	maxWait := flag.Duration("max", 0, "with -expect close: latest accepted close after the last turn")
 	silent := flag.Duration("silent", 0, "with -expect open: how long to stay silent")
 	flag.Parse()
-	c := client{model: *model, input: *input, framesDir: *frames, failTurn: *failTurn}
+	c := client{model: *model, input: *input, framesDir: *frames, failTurn: *failTurn, errorTurn: *errorTurn}
 	if err := c.run(*url, *key, *turns, *every, *minTurn, *expect, *minWait, *maxWait, *silent); err != nil {
 		fmt.Println("FAIL:", err)
 		os.Exit(1)
@@ -68,7 +72,7 @@ func main() {
 // client holds what every turn needs.
 type client struct {
 	model, input, framesDir string
-	failTurn                int
+	failTurn, errorTurn     int
 	conn                    *websocket.Conn
 	frames                  chan frame
 }
@@ -157,8 +161,8 @@ func (c *client) run(url, key string, turns int, every, minTurn time.Duration, e
 // or error event fails it. The -fail-turn turn is the reverse: it needs an
 // error event, and response.completed fails it.
 func (c *client) turn(n int) error {
-	text, wantError := fmt.Sprintf("%s %d", c.input, n), n == c.failTurn
-	if wantError {
+	text, wantError := fmt.Sprintf("%s %d", c.input, n), n == c.failTurn || n == c.errorTurn
+	if n == c.failTurn {
 		text = fmt.Sprintf("verify-fail %d", n)
 	}
 	doc := ojson.NewDocString(`{"type":"response.create","input":[{"type":"message","role":"user","content":[{"type":"input_text"}]}]}`)
@@ -185,6 +189,9 @@ func (c *client) turn(n int) error {
 			if f.err != nil {
 				return fmt.Errorf("turn %d: read: %w", n, f.err)
 			}
+			if err := c.saveReceived(f.payload); err != nil {
+				return fmt.Errorf("turn %d: %w", n, err)
+			}
 			switch ojson.GetBytesNoCopy(f.payload, "type").String() {
 			case "response.completed":
 				if wantError {
@@ -202,6 +209,19 @@ func (c *client) turn(n int) error {
 			return fmt.Errorf("turn %d: no response.completed within 30s", n)
 		}
 	}
+}
+
+// saveReceived appends a received frame to -frames DIR/received.jsonl.
+func (c *client) saveReceived(payload []byte) error {
+	if c.framesDir == "" {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(c.framesDir, "received.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("save received frame: %w", err)
+	}
+	_, err = f.Write(append(append([]byte(nil), payload...), '\n'))
+	return errors.Join(err, f.Close())
 }
 
 func since(t time.Time) time.Duration { return time.Since(t).Round(time.Millisecond) }
