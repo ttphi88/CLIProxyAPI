@@ -200,7 +200,7 @@ func (s *Server) registerKeySpendRoutes() {
 	if enforcer == nil {
 		return
 	}
-	usage := func(client keyspend.Client, shape func([]keyspend.Standing) []byte) gin.HandlerFunc {
+	usage := func(client keyspend.Client, shape func(*keyspend.Standing) []byte) gin.HandlerFunc {
 		return func(c *gin.Context) {
 			apiKey := coreusage.APIKeyFromContext(c.Request.Context())
 			if enforcer.SpendUnavailable(apiKey) {
@@ -211,7 +211,7 @@ func (s *Server) registerKeySpendRoutes() {
 				c.Data(status, "application/json", body)
 				return
 			}
-			c.Data(http.StatusOK, "application/json", shape(enforcer.SpendStandings(apiKey)))
+			c.Data(http.StatusOK, "application/json", shape(enforcer.SpendStanding(apiKey)))
 		}
 	}
 	auth := AuthMiddleware(s.accessManager)

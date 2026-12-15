@@ -118,35 +118,35 @@ func charge(t *testing.T, meter *keyspend.Meter, key string) {
 
 func TestAdmitSpendRefusesInTheProtocolsShape(t *testing.T) {
 	e, meter := spendEnforcer(t)
-	if refusal := e.AdmitSpend("capped", "claude", []string{"m"}); refusal != nil {
-		t.Fatalf("a fresh capped key: %s", refusal.Body)
+	if w, refusal := e.AdmitSpend("capped", "claude", []string{"m"}); refusal != nil || w == nil || w.Cap != 50000 || w.Spent != 0 {
+		t.Fatalf("fresh capped key: standing %+v, refusal %+v", w, refusal)
 	}
-	if refusal := e.AdmitSpend("capped", "openai-response", []string{"m", "unpriced"}); refusal == nil || refusal.StatusCode != http.StatusForbidden ||
+	if _, refusal := e.AdmitSpend("capped", "openai-response", []string{"m", "unpriced"}); refusal == nil || refusal.StatusCode != http.StatusForbidden ||
 		ojson.GetBytesNoCopy(refusal.Body, "error.code").String() != "model_not_priced" {
 		t.Fatalf("a capped key on an unpriced model: %+v, want 403 model_not_priced", refusal)
 	}
-	if refusal := e.AdmitSpend("free", "claude", []string{"unpriced"}); refusal != nil {
-		t.Fatalf("a key without a limit on an unpriced model: %s", refusal.Body)
+	if w, refusal := e.AdmitSpend("free", "claude", []string{"unpriced"}); refusal != nil || w != nil {
+		t.Fatalf("uncapped key: standing %+v, refusal %+v", w, refusal)
 	}
 	charge(t, meter, "capped")
 	if h := e.SpendHeaders("capped", "claude"); h.Get("Anthropic-Ratelimit-Unified-7d-Utilization") != "0.52" {
 		t.Fatalf("after $0.026 of $0.05 the Claude headers are %v, want utilization 0.52", h)
 	}
 	charge(t, meter, "capped") // $0.052, at the limit
-	refusal := e.AdmitSpend("capped", "claude", []string{"m"})
+	_, refusal := e.AdmitSpend("capped", "claude", []string{"m"})
 	if refusal == nil || refusal.StatusCode != http.StatusTooManyRequests || ojson.GetBytesNoCopy(refusal.Body, "error.type").String() != "rate_limit_error" ||
 		refusal.Headers.Get("Retry-After") == "" || refusal.Headers.Get("Anthropic-Ratelimit-Unified-7d-Status") != "rejected" {
 		t.Fatalf("Claude at the limit: %+v", refusal)
 	}
-	refusal = e.AdmitSpend("capped", "openai-response", []string{"m"})
+	_, refusal = e.AdmitSpend("capped", "openai-response", []string{"m"})
 	if refusal == nil || refusal.StatusCode != http.StatusTooManyRequests || ojson.GetBytesNoCopy(refusal.Body, "error.type").String() != "usage_limit_reached" ||
 		ojson.GetBytesNoCopy(refusal.Body, "error.limit_window_minutes").Int() != 10080 || refusal.Addon.Get("X-Codex-Secondary-Used-Percent") != "104" {
 		t.Fatalf("Codex at the limit: %+v %s", refusal, refusal.Body)
 	}
-	if refusal = e.AdmitSpend("capped", "gemini", []string{"m"}); refusal == nil || ojson.GetBytesNoCopy(refusal.Body, "error.code").String() != "key_weekly_limit_reached" {
+	if _, refusal = e.AdmitSpend("capped", "gemini", []string{"m"}); refusal == nil || ojson.GetBytesNoCopy(refusal.Body, "error.code").String() != "key_weekly_limit_reached" {
 		t.Fatalf("Gemini at the limit: %+v", refusal)
 	}
-	if refusal = NewEnforcer(e.store, nil).AdmitSpend("capped", "claude", []string{"m"}); refusal == nil || refusal.StatusCode != http.StatusServiceUnavailable {
+	if _, refusal = NewEnforcer(e.store, nil).AdmitSpend("capped", "claude", []string{"m"}); refusal == nil || refusal.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("without a meter: %+v, want 503", refusal)
 	}
 }
@@ -310,7 +310,7 @@ func TestReissuedKeyIsHeldToItsOwnLimit(t *testing.T) {
 		t.Fatalf("create: %d %v", code, body)
 	}
 	charge(t, h.meter, "a")
-	if refusal := NewEnforcer(h.store, nil).WithMeter(h.meter).AdmitSpend("a", "claude", []string{"m"}); refusal == nil {
+	if _, refusal := NewEnforcer(h.store, nil).WithMeter(h.meter).AdmitSpend("a", "claude", []string{"m"}); refusal == nil {
 		t.Fatalf("the new a, over its $0.01 limit, was admitted (b spent %d)", h.meter.Windows(time.Now())[string(HashKey("b"))][keyspend.Weekly].Spent)
 	}
 	if got := h.meter.Windows(time.Now())[string(HashKey("b"))][keyspend.Weekly].Spent; got != 0 {

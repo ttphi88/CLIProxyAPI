@@ -70,15 +70,6 @@ func HeaderFamily(name string) Family {
 	return FamilyNone
 }
 
-func weekly(s []Standing) (Standing, bool) {
-	for _, standing := range s {
-		if standing.Kind == Weekly {
-			return standing, true
-		}
-	}
-	return Standing{}, false
-}
-
 func unix(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
 
 func round(v float64, places int) float64 {
@@ -99,15 +90,14 @@ func claudeStatus(s Standing) string {
 }
 
 // Headers are the key's limit headers in the client's shape; nil for the generic client.
-func Headers(c Client, s []Standing) http.Header {
-	w, ok := weekly(s)
-	if !ok {
+func Headers(c Client, w *Standing) http.Header {
+	if w == nil {
 		return nil
 	}
 	h := http.Header{}
 	switch c {
 	case ClientClaude:
-		status, reset := claudeStatus(w), unix(w.ResetsAt())
+		status, reset := claudeStatus(*w), unix(w.ResetsAt())
 		h.Set("Anthropic-Ratelimit-Unified-Status", status)
 		h.Set("Anthropic-Ratelimit-Unified-7d-Utilization", formatFloat(round(w.UsedFraction(), 4)))
 		h.Set("Anthropic-Ratelimit-Unified-7d-Reset", reset)
@@ -173,7 +163,7 @@ func RefusalResponse(c Client, r *Refusal) (status int, body []byte, h http.Head
 		message := fmt.Sprintf("This API key has reached its weekly usage limit of $%.2f. It resets at %s.",
 			s.Cap.USD(), resetsAt.UTC().Format(time.RFC3339))
 		status = http.StatusTooManyRequests
-		for key, values := range Headers(c, []Standing{s}) {
+		for key, values := range Headers(c, &s) {
 			h[key] = values
 		}
 		h.Set("Retry-After", strconv.FormatInt(wait, 10))
@@ -219,9 +209,9 @@ type claudeUsage struct {
 
 // ClaudeUsage is GET /api/oauth/usage: utilization is a percent here, unlike
 // the 0-to-1 header. The five-hour window is null in this release.
-func ClaudeUsage(s []Standing) []byte {
+func ClaudeUsage(w *Standing) []byte {
 	var out claudeUsage
-	if w, ok := weekly(s); ok {
+	if w != nil {
 		out.SevenDay = &claudeWindow{Utilization: round(100*w.UsedFraction(), 2), ResetsAt: w.ResetsAt().UTC().Format(time.RFC3339)}
 	}
 	body, _ := json.Marshal(out)
@@ -258,10 +248,10 @@ func codexWindowOf(w Standing) *codexWindow {
 
 // CodexUsage is GET /backend-api/wham/usage with the weekly window in the
 // secondary slot and no primary window.
-func CodexUsage(s []Standing) []byte {
+func CodexUsage(w *Standing) []byte {
 	out := codexUsage{PlanType: planType, RateLimit: codexRateLimit{Allowed: true}}
-	if w, ok := weekly(s); ok {
-		out.RateLimit.SecondaryWindow = codexWindowOf(w)
+	if w != nil {
+		out.RateLimit.SecondaryWindow = codexWindowOf(*w)
 		out.RateLimit.Allowed, out.RateLimit.LimitReached = !w.Exhausted(), w.Exhausted()
 	}
 	body, _ := json.Marshal(out)
@@ -290,12 +280,11 @@ type codexEvent struct {
 
 // CodexRateLimitsEvent is the Responses WebSocket codex.rate_limits event with
 // the key's weekly window in the secondary slot; nil without a weekly limit.
-func CodexRateLimitsEvent(s []Standing) []byte {
-	w, ok := weekly(s)
-	if !ok {
+func CodexRateLimitsEvent(w *Standing) []byte {
+	if w == nil {
 		return nil
 	}
-	cw := codexWindowOf(w)
+	cw := codexWindowOf(*w)
 	event := codexEvent{Type: "codex.rate_limits", PlanType: planType, RateLimits: codexEventLimits{
 		Allowed: !w.Exhausted(), LimitReached: w.Exhausted(),
 		Secondary: &codexEventWindow{UsedPercent: cw.UsedPercent, WindowMinutes: int64(w.Kind.Length().Minutes()),

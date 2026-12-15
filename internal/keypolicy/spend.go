@@ -49,11 +49,11 @@ func storedSchema(doc Document) int {
 	return 1
 }
 
-func spendLimits(p Policy) []keyspend.Limit {
+func spendLimit(p Policy) *keyspend.Limit {
 	if p.WeeklyLimit == nil {
 		return nil
 	}
-	return []keyspend.Limit{{Kind: keyspend.Weekly, Cap: keyspend.MicrosFromUSD(p.WeeklyLimit.USD)}}
+	return &keyspend.Limit{Kind: keyspend.Weekly, Cap: keyspend.MicrosFromUSD(p.WeeklyLimit.USD)}
 }
 
 // WithMeter gives the enforcer the spend meter; nil refuses every key with a
@@ -76,24 +76,20 @@ func (e *Enforcer) Meter() *keyspend.Meter {
 // AdmitSpend runs after routing with the billing models of the call. It
 // refuses a key with a weekly limit that has reached it, or that calls a model
 // without a price, in the entry protocol's shape.
-func (e *Enforcer) AdmitSpend(apiKey, entryProtocol string, billingModels []string) *interfaces.ErrorMessage {
+func (e *Enforcer) AdmitSpend(apiKey, entryProtocol string, billingModels []string) (*keyspend.Standing, *interfaces.ErrorMessage) {
 	policy, ok, refusal := e.policyFor(apiKey)
-	if refusal != nil || !ok {
-		return refusal
+	if refusal != nil || !ok || policy.WeeklyLimit == nil {
+		return nil, refusal
 	}
-	limits := spendLimits(policy)
-	if len(limits) == 0 {
-		return nil
-	}
-	decision := e.meter.Admit(string(HashKey(apiKey)), limits, billingModels, e.now())
+	decision := e.meter.Admit(string(HashKey(apiKey)), spendLimit(policy), billingModels, e.now())
 	if decision.Refusal == nil {
-		return nil
+		return decision.Standing, nil
 	}
 	status, body, headers := keyspend.RefusalResponse(keyspend.ClientFor(entryProtocol), decision.Refusal)
 	// The Responses WebSocket builds its error event's headers from Addon.
 	addon := headers.Clone()
 	addon.Del("Content-Type")
-	return &interfaces.ErrorMessage{
+	return nil, &interfaces.ErrorMessage{
 		StatusCode:     status,
 		Error:          &refusalError{status: status, body: body},
 		DirectResponse: true,
@@ -116,26 +112,18 @@ func (e *Enforcer) HasWeeklyLimit(apiKey string) bool {
 	return refusal == nil && ok && policy.WeeklyLimit != nil
 }
 
-// SpendStandings returns the key's position in each limited window, nil for a
-// key without a weekly limit.
-func (e *Enforcer) SpendStandings(apiKey string) []keyspend.Standing {
+// SpendStanding returns the current weekly spend for a capped key.
+func (e *Enforcer) SpendStanding(apiKey string) *keyspend.Standing {
 	policy, ok, refusal := e.policyFor(apiKey)
-	if refusal != nil || !ok {
+	if refusal != nil || !ok || policy.WeeklyLimit == nil || e.meter == nil {
 		return nil
 	}
-	limits := spendLimits(policy)
-	if len(limits) == 0 || e.meter == nil {
-		return nil
-	}
-	return e.meter.Standings(string(HashKey(apiKey)), limits, e.now())
+	standing := e.meter.Standing(string(HashKey(apiKey)), *spendLimit(policy), e.now())
+	return &standing
 }
 
 // SpendHeaders are the key's limit headers in the entry protocol's shape, nil
 // for a key without a weekly limit or a protocol without a shape.
 func (e *Enforcer) SpendHeaders(apiKey, entryProtocol string) http.Header {
-	standings := e.SpendStandings(apiKey)
-	if len(standings) == 0 {
-		return nil
-	}
-	return keyspend.Headers(keyspend.ClientFor(entryProtocol), standings)
+	return keyspend.Headers(keyspend.ClientFor(entryProtocol), e.SpendStanding(apiKey))
 }

@@ -47,15 +47,11 @@ func call(k string, requested time.Time) coreusage.Record {
 // 1000 × $1/M + 500 × $2/M = 1000 + 1000 micro-dollars.
 const callCost = Micros(2000)
 
-var weeklyCap = []Limit{{Kind: Weekly, Cap: 5000}}
+var weeklyCap = &Limit{Kind: Weekly, Cap: 5000}
 
 func standing(t *testing.T, m *Meter, key string) Standing {
 	t.Helper()
-	s := m.Standings(HashKey(key), weeklyCap, m.now())
-	if len(s) != 1 {
-		t.Fatalf("standings: %d, want 1", len(s))
-	}
-	return s[0]
+	return m.Standing(HashKey(key), *weeklyCap, m.now())
 }
 
 func TestWindowOpensOnFirstChargeAndExpiresAfterSevenDays(t *testing.T) {
