@@ -32,7 +32,7 @@ import (
 const (
 	codexUserAgent             = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
 	codexOriginator            = "codex-tui"
-	codexDefaultImageToolModel = "gpt-image-2"
+	codexDefaultImageToolModel = keyspend.CodexDefaultImageToolModel // fork: key spend
 	codexResponsesLiteHeader   = "X-OpenAI-Internal-Codex-Responses-Lite"
 )
 
@@ -1006,23 +1006,6 @@ func publishCodexImageToolUsageWithOutputItems(ctx context.Context, reporter *he
 		return
 	}
 	reporter.EnsurePublished(ctx)
-	reporter.PublishAdditionalModel(ctx, codexImageGenerationToolModel(body), detail)
-}
-
-func init() { keyspend.CodexImageToolModel = codexImageGenerationToolModel } // fork: key spend: admission prices the image tool's model
-
-func codexImageGenerationToolModel(body []byte) string {
-	tools := ojson.GetBytesNoCopy(body, "tools")
-	if tools.IsArray() {
-		for _, tool := range tools.Array() {
-			if tool.Get("type").String() != "image_generation" {
-				continue
-			}
-			if model := strings.TrimSpace(tool.Get("model").String()); model != "" {
-				return strings.Clone(model)
-			}
-			break
-		}
-	}
-	return codexDefaultImageToolModel
+	model, _ := keyspend.CodexImageToolModel(body) // fork: key spend
+	reporter.PublishAdditionalModel(ctx, model, detail)
 }

@@ -36,18 +36,16 @@ func (h *BaseAPIHandler) admitKeySpend(ctx context.Context, entryProtocol string
 		return nil
 	}
 	apiKey := coreusage.APIKeyFromContext(ctx)
-	if refusal := h.KeyPolicy.AdmitSpend(apiKey, entryProtocol, billingModels); refusal != nil {
+	standing, refusal := h.KeyPolicy.AdmitSpend(apiKey, entryProtocol, billingModels)
+	if refusal != nil || standing == nil {
 		return refusal
-	}
-	if !h.KeyPolicy.HasWeeklyLimit(apiKey) {
-		return nil
 	}
 	ginCtx := ginFrom(ctx)
 	if ginCtx == nil {
 		return nil
 	}
 	ginCtx.Set(keySpendCappedKey, true)
-	for name, values := range h.KeyPolicy.SpendHeaders(apiKey, entryProtocol) {
+	for name, values := range keyspend.Headers(keyspend.ClientFor(entryProtocol), standing) {
 		ginCtx.Writer.Header()[name] = values
 	}
 	return nil
@@ -118,26 +116,13 @@ func (h *BaseAPIHandler) keySpendCallModels(ctx context.Context, providers []str
 }
 
 func withImageToolModel(models []string, codex bool, rawJSON []byte) []string {
-	if len(models) == 0 || !codex || !hasImageGenerationTool(rawJSON) {
+	if len(models) == 0 || !codex {
 		return models
 	}
-	if image := keyspend.CodexImageToolModel(rawJSON); image != "" && !slices.Contains(models, image) {
+	if image, present := keyspend.CodexImageToolModel(rawJSON); present && !slices.Contains(models, image) {
 		models = append(models, image)
 	}
 	return models
-}
-
-func hasImageGenerationTool(body []byte) bool {
-	tools := ojson.GetBytesNoCopy(body, "tools")
-	if !tools.IsArray() {
-		return false
-	}
-	for _, tool := range tools.Array() {
-		if tool.Get("type").String() == "image_generation" {
-			return true
-		}
-	}
-	return false
 }
 
 func withoutThinkingSuffix(model string) string {
@@ -203,7 +188,8 @@ func (h *BaseAPIHandler) AdmitKeySpendTurn(ctx context.Context, target Execution
 		}
 		models = withImageToolModel(h.billingModelsOn(accounts, target.Model), slices.Contains(providers, "codex"), rawJSON)
 	}
-	return h.KeyPolicy.AdmitSpend(apiKey, "openai-response", models)
+	_, refusal := h.KeyPolicy.AdmitSpend(apiKey, "openai-response", models)
+	return refusal
 }
 
 // KeySpendWebsocketPayloads drops the account's codex.rate_limits events and
@@ -219,18 +205,18 @@ func (h *BaseAPIHandler) KeySpendWebsocketPayloads(c *gin.Context, payloads [][]
 	if !h.keySpendCapped(c, apiKey) {
 		return payloads
 	}
-	standings := h.KeyPolicy.SpendStandings(apiKey)
+	standing := h.KeyPolicy.SpendStanding(apiKey)
 	out := make([][]byte, 0, len(payloads)+1)
 	for _, payload := range payloads {
 		switch ojson.GetBytesNoCopy(payload, "type").String() {
 		case "codex.rate_limits":
 			continue
 		case "response.created":
-			if len(standings) > 0 {
-				out = append(out, keyspend.CodexRateLimitsEvent(standings))
+			if standing != nil {
+				out = append(out, keyspend.CodexRateLimitsEvent(standing))
 			}
 		case "error", "response.failed":
-			payload = withKeyLimitHeaders(payload, keyspend.Headers(keyspend.ClientCodex, standings))
+			payload = withKeyLimitHeaders(payload, keyspend.Headers(keyspend.ClientCodex, standing))
 		}
 		out = append(out, payload)
 	}

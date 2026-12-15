@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	_ "github.com/mattn/go-sqlite3" // SQLite driver; needs CGO
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -405,10 +406,22 @@ func (t Tokens) at(r Rates) Micros {
 	return Micros(math.Round(sum))
 }
 
-// CodexImageToolModel names the model a Codex request's image tool bills, the
-// selector the executor's usage record uses; internal/runtime/executor
-// installs it. Empty means no image tool to check.
-var CodexImageToolModel = func(body []byte) string { return "" }
+const CodexDefaultImageToolModel = "gpt-image-2"
+
+// CodexImageToolModel returns the billing model and whether the request
+// includes the tool. Usage reports still need a default for injected tools.
+func CodexImageToolModel(body []byte) (string, bool) {
+	for _, tool := range ojson.GetBytesNoCopy(body, "tools").Array() {
+		if tool.Get("type").String() != "image_generation" {
+			continue
+		}
+		if model := strings.TrimSpace(tool.Get("model").String()); model != "" {
+			return strings.Clone(model), true
+		}
+		return CodexDefaultImageToolModel, true
+	}
+	return CodexDefaultImageToolModel, false
+}
 
 // File is the meter's SQLite file, next to the policy file.
 const File = "key-usage.sqlite"
@@ -661,8 +674,8 @@ func HashKey(apiKey string) string {
 
 // Decision is admission's answer for one priced model call.
 type Decision struct {
-	Standings []Standing
-	Refusal   *Refusal
+	Standing *Standing
+	Refusal  *Refusal
 }
 
 type RefusalReason int
@@ -682,29 +695,27 @@ type Refusal struct {
 // Admit runs after routing with the billing models the call will charge,
 // including the Codex image tool's model when that tool is enabled. A key at
 // its cap is refused first, then a call to a model without a price.
-func (m *Meter) Admit(hash string, limits []Limit, models []string, now time.Time) Decision {
-	if len(limits) == 0 {
+func (m *Meter) Admit(hash string, limit *Limit, models []string, now time.Time) Decision {
+	if limit == nil {
 		return Decision{}
 	}
 	if m == nil {
 		return Decision{Refusal: &Refusal{Reason: Unavailable}}
 	}
-	standings := m.Standings(hash, limits, now)
-	for _, s := range standings {
-		if s.Exhausted() {
-			return Decision{Standings: standings, Refusal: &Refusal{Reason: Exhausted, Standing: s}}
-		}
+	standing := m.Standing(hash, *limit, now)
+	if standing.Exhausted() {
+		return Decision{Refusal: &Refusal{Reason: Exhausted, Standing: standing}}
 	}
 	if !m.CanCount() {
-		return Decision{Standings: standings, Refusal: &Refusal{Reason: Unavailable}}
+		return Decision{Refusal: &Refusal{Reason: Unavailable}}
 	}
 	book := m.Prices()
 	for _, model := range models {
 		if !book.Priced(model) {
-			return Decision{Standings: standings, Refusal: &Refusal{Reason: Unpriced, Model: model}}
+			return Decision{Refusal: &Refusal{Reason: Unpriced, Model: model}}
 		}
 	}
-	return Decision{Standings: standings}
+	return Decision{Standing: &standing}
 }
 
 // HandleUsage is the accounting sink Manager.Publish calls inline, so a
@@ -834,17 +845,13 @@ func serviceTier(r coreusage.Record) string {
 	return ""
 }
 
-// Standings returns the key's position at now in each limited window of the
-// windows its hash uses.
-func (m *Meter) Standings(hash string, limits []Limit, now time.Time) []Standing {
-	out := make([]Standing, 0, len(limits))
+// Standing returns the key's current spend against the limit.
+func (m *Meter) Standing(hash string, limit Limit, now time.Time) Standing {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	owner, _ := m.ownerLocked(hash, now, now)
-	for _, l := range limits {
-		out = append(out, Standing{Limit: l, Window: m.windows[windowKey{owner, l.Kind}].At(l.Kind, now), Now: now})
-	}
-	return out
+	window := m.windows[windowKey{owner, limit.Kind}].At(limit.Kind, now)
+	return Standing{Limit: limit, Window: window, Now: now}
 }
 
 // Windows returns the open windows at now by owning hash: a hash rotated

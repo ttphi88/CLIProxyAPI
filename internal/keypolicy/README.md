@@ -128,7 +128,7 @@ Request bodies refuse unknown fields and anything after the JSON value. Key-list
 | `sdk/api/handlers/openai/openai_responses_websocket_forward.go` | the key's `codex.rate_limits` event and the key's headers on error events, CPA's and forwarded ones; during a stop, a duplex stream ends after its turn, or at once when idle |
 | `sdk/api/handlers/openai/openai_responses_websocket.go` | spend admission for duplex follow-up turns, by the turn's bound route; the socket registers for the stop's drain, and starts no turn once it begins |
 | `sdk/api/handlers/handlers.go`, `internal/api/server.go` | `BaseAPIHandler.Websockets`, the open sockets; `Stop` drains them before the meter's final save |
-| `internal/runtime/executor/codex_executor_request.go` | `CodexImageToolModel`: the image tool's billing model, for the admission check |
+| `internal/runtime/executor/codex_executor_request.go` | Uses the same image billing model as the admission check |
 | `sdk/api/handlers/handlers_execution.go`, `handlers_stream.go` | model check and account gate first; 429 at the "no account" error sites |
 | `sdk/api/handlers/handlers_interceptors.go`, `gemini/gemini_handlers.go` | hide models in lists and details |
 | `sdk/api/handlers/openai/openai_responses_websocket.go` | keys with a policy skip the Codex duplex path, whose follow-up `response.create` frames start responses without an account pick |

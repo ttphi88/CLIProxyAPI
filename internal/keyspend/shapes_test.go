@@ -36,7 +36,8 @@ func sampleStanding() Standing {
 
 func TestHeadersUseTheWeeklySlot(t *testing.T) {
 	reset := "1797840000" // t0 + 7 days
-	codex := Headers(ClientCodex, []Standing{sampleStanding()})
+	w := sampleStanding()
+	codex := Headers(ClientCodex, &w)
 	if codex.Get("X-Codex-Secondary-Used-Percent") != "65" || codex.Get("X-Codex-Secondary-Window-Minutes") != "10080" ||
 		codex.Get("X-Codex-Secondary-Reset-At") != reset {
 		t.Fatalf("Codex headers %v", codex)
@@ -46,12 +47,12 @@ func TestHeadersUseTheWeeklySlot(t *testing.T) {
 			t.Fatalf("Codex headers fill the primary slot: %v", codex)
 		}
 	}
-	claude := Headers(ClientClaude, []Standing{sampleStanding()})
+	claude := Headers(ClientClaude, &w)
 	if claude.Get("Anthropic-Ratelimit-Unified-7d-Utilization") != "0.65" || claude.Get("Anthropic-Ratelimit-Unified-7d-Reset") != reset ||
 		claude.Get("Anthropic-Ratelimit-Unified-7d-Status") != "allowed" || claude.Get("Anthropic-Ratelimit-Unified-Representative-Claim") != "seven_day" {
 		t.Fatalf("Claude headers %v", claude)
 	}
-	if Headers(ClientGeneric, []Standing{sampleStanding()}) != nil {
+	if Headers(ClientGeneric, &w) != nil {
 		t.Fatal("the generic client got limit headers")
 	}
 }

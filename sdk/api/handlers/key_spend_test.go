@@ -101,9 +101,6 @@ func TestKeySpendResolvesASuffixedAliasAsExecutionDoes(t *testing.T) {
 // tool, and never for a token count.
 func TestKeySpendAddsTheImageModelOnlyWithTheImageTool(t *testing.T) {
 	h, _ := keySpendHandler(t)
-	previous := keyspend.CodexImageToolModel
-	keyspend.CodexImageToolModel = func([]byte) string { return "gpt-image-2" } // the executor's selector answers its default without a tool
-	t.Cleanup(func() { keyspend.CodexImageToolModel = previous })
 	plain := []byte(`{"model":"gpt-x","tools":[{"type":"function","name":"f"}]}`)
 	if got := h.keySpendCallModels(cappedContext(), []string{"codex"}, "gpt-x", plain); slices.Contains(got, "gpt-image-2") {
 		t.Fatalf("billing models %v for a request without the image tool, want no gpt-image-2", got)
@@ -111,6 +108,10 @@ func TestKeySpendAddsTheImageModelOnlyWithTheImageTool(t *testing.T) {
 	withTool := []byte(`{"model":"gpt-x","tools":[{"type":"image_generation"}]}`)
 	if got := h.keySpendCallModels(cappedContext(), []string{"codex"}, "gpt-x", withTool); !slices.Contains(got, "gpt-image-2") {
 		t.Fatalf("billing models %v for a request with the image tool, want gpt-image-2", got)
+	}
+	explicit := []byte(`{"tools":[{"type":"function"},{"type":"image_generation","model":" custom-image "}]} `)
+	if got := h.keySpendCallModels(cappedContext(), []string{"codex"}, "gpt-x", explicit); !slices.Contains(got, "custom-image") || slices.Contains(got, "gpt-image-2") {
+		t.Fatalf("billing models %v, want the explicit image model only alongside gpt-x", got)
 	}
 	// A token count runs no tool: its hook prices the routed models alone.
 	if got := h.keySpendBillingModels(cappedContext(), []string{"codex"}, "gpt-x"); slices.Contains(got, "gpt-image-2") {
@@ -229,9 +230,6 @@ func (e *countExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Reque
 // tool's model, the count still runs (review r2, C1).
 func TestKeySpendTokenCountIgnoresTheImageTool(t *testing.T) {
 	h, _ := keySpendHandler(t)
-	previous := keyspend.CodexImageToolModel
-	keyspend.CodexImageToolModel = func([]byte) string { return "gpt-image-2" }
-	t.Cleanup(func() { keyspend.CodexImageToolModel = previous })
 	meter, err := keyspend.Open(filepath.Join(t.TempDir(), keyspend.File))
 	if err != nil {
 		t.Fatal(err)
