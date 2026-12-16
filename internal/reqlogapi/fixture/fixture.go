@@ -25,6 +25,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -87,6 +88,31 @@ type Expected struct {
 	BackfillEvents int         `json:"backfill_events"` // usage_events older than the first calls row
 	LongSession    string      `json:"long_session"`
 	LongCalls      int         `json:"long_calls"`
+	ClaudeCode     CCExpect    `json:"claude_code"`
+}
+
+// CCExpect is the fixture's Claude Code thread, whose side requests (a title,
+// prompt suggestions, a WebFetch summary) share the main session id.
+type CCExpect struct {
+	Session     string    `json:"session"`
+	Calls       int       `json:"calls"`
+	Side        []int     `json:"side"`     // turn numbers of the side requests
+	Messages    []Message `json:"messages"` // GET .../messages, in order
+	FirstPrompt string    `json:"first_prompt"`
+	LastReply   string    `json:"last_reply"`
+	Pages       []Page    `json:"pages"` // one-turn pages that start right after a side request
+}
+
+// Message is one message of GET /v1/threads/{session_id}/messages.
+type Message struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+// Page is the new input of the one turn at From, read with limit=1.
+type Page struct {
+	From     int    `json:"from"`
+	NewInput []Item `json:"new_input"`
 }
 
 // Options say where to write and around which time.
@@ -208,6 +234,7 @@ func (g *gen) traffic() {
 	g.sideCall(TeamA, a.Add(-6*time.Hour), false)
 
 	g.backfillEvents(a.Add(-20*24*time.Hour), 25)
+	g.claudeCodeThread(TeamA, a.Add(-5*time.Hour))
 	g.expected.Requests = len(g.records)
 	g.expected.Calls = len(g.calls)
 }
@@ -315,7 +342,7 @@ func (g *gen) messagesThread(key, model, session, parent string, start time.Time
 		}
 		g.request(&reqlogdb.Record{Time: rowTime, Duration: latency + 10*time.Millisecond, RequestID: requestID, Method: "POST", URL: "/v1/messages",
 			Status: 200, Model: model, KeyHash: reqlogdb.KeyHash(clientKey(key)), Headers: headers(clientKey(key), "X-Claude-Code-Session-Id", session),
-			Body: []byte(body), Response: anthropicSSE(model, block, tokens)})
+			Body: []byte(body), Response: anthropicSSE(model, tokens, block)})
 		g.call(&reqlogdb.Call{Time: callTime, RequestID: requestID, SessionID: session, ParentSessionID: parent, KeyHash: reqlogdb.KeyHash(clientKey(key)),
 			Model: model, Provider: "claude", Stream: true, Tokens: tokens, Latency: latency, TTFT: latency / 4}, raw)
 		if session == g.expected.LongSession && i == 10 {
@@ -330,24 +357,123 @@ func (g *gen) messagesThread(key, model, session, parent string, start time.Time
 	}
 }
 
-func anthropicSSE(model, block string, t reqlogdb.CallTokens) []byte {
+func anthropicSSE(model string, t reqlogdb.CallTokens, blocks ...string) []byte {
 	var b strings.Builder
 	ev := func(typ, data string) { fmt.Fprintf(&b, "event: %s\ndata: %s\n\n", typ, data) }
 	ev("message_start", `{"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":`+q(model)+
 		`,"content":[],"usage":{"input_tokens":`+fmt.Sprint(t.UncachedInput)+`,"cache_read_input_tokens":`+fmt.Sprint(t.CacheRead)+
 		`,"cache_creation_input_tokens":`+fmt.Sprint(t.CacheWrite)+`,"output_tokens":1}}}`)
-	parsed := ojson.Parse(block)
-	if parsed.Get("type").String() == "tool_use" {
-		ev("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":`+q(parsed.Get("id").String())+`,"name":"Bash","input":{}}}`)
-		ev("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":`+q(parsed.Get("input").Raw)+`}}`)
-	} else {
-		ev("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
-		ev("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":`+q(parsed.Get("text").String())+`}}`)
+	for i, block := range blocks {
+		idx := fmt.Sprint(i)
+		parsed := ojson.Parse(block)
+		if parsed.Get("type").String() == "tool_use" {
+			ev("content_block_start", `{"type":"content_block_start","index":`+idx+`,"content_block":{"type":"tool_use","id":`+q(parsed.Get("id").String())+
+				`,"name":`+q(parsed.Get("name").String())+`,"input":{}}}`)
+			ev("content_block_delta", `{"type":"content_block_delta","index":`+idx+`,"delta":{"type":"input_json_delta","partial_json":`+q(parsed.Get("input").Raw)+`}}`)
+		} else {
+			ev("content_block_start", `{"type":"content_block_start","index":`+idx+`,"content_block":{"type":"text","text":""}}`)
+			ev("content_block_delta", `{"type":"content_block_delta","index":`+idx+`,"delta":{"type":"text_delta","text":`+q(parsed.Get("text").String())+`}}`)
+		}
+		ev("content_block_stop", `{"type":"content_block_stop","index":`+idx+`}`)
 	}
-	ev("content_block_stop", `{"type":"content_block_stop","index":0}`)
 	ev("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":`+fmt.Sprint(t.Output)+`}}`)
 	ev("message_stop", `{"type":"message_stop"}`)
 	return []byte(b.String())
+}
+
+// claudeCodeThread adds a Claude Code thread with the side requests Claude
+// Code sends under the main session id, in their real shapes: a title call
+// with no tools key, the first turn (reminders, the prompt and a system-role
+// environment message), a prompt suggestion, the second turn (a reply and a
+// WebFetch call), the WebFetch summary with tools [], the last turn, and a
+// last prompt suggestion.
+func (g *gen) claudeCodeThread(key string, start time.Time) {
+	const (
+		model    = "claude-opus-5-5"
+		small    = "claude-haiku-5-5"
+		thinking = `{"type":"enabled","budget_tokens":4096}`
+		tools    = `[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}},` +
+			`{"name":"WebFetch","description":"Fetch a web page","input_schema":{"type":"object","properties":{"url":{"type":"string"},"prompt":{"type":"string"}}}}]`
+		titleFormat = `{"effort":"medium","format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},` +
+			`"required":["title"],"additionalProperties":false}}}`
+		prompt1    = "Add a dark mode toggle to the synthetic settings page."
+		reply1     = "I added the toggle to the synthetic settings page and saved the choice."
+		prompt2    = "Check the fixture style guide before you pick the dark colors."
+		reply2     = "I'll read the synthetic style guide first."
+		reply3     = "The style guide asks for slate tones, so the dark theme now uses them."
+		fetchInput = `{"url":"https://example.com/fixture-style","prompt":"Which colors does the guide use for dark themes?"}`
+		summary    = "The synthetic guide uses slate tones for dark themes."
+		suggestion = "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\n\n" +
+			"FIRST: Look at the user's recent messages and original request. Then suggest one short next prompt."
+		opened = "<ide_opened_file>The user opened the file settings.tsx in the IDE. This may or may not be related to the current task.</ide_opened_file>"
+	)
+	session := g.newSession()
+	keyHash := reqlogdb.KeyHash(clientKey(key))
+	hdr := headers(clientKey(key), "X-Claude-Code-Session-Id", session)
+	text := func(s string) string { return `{"type":"text","text":` + q(s) + `}` }
+	msg := func(role string, blocks ...string) string {
+		return `{"role":"` + role + `","content":[` + strings.Join(blocks, ",") + `]}`
+	}
+	t := start
+	add := func(model, body string, latency time.Duration, blocks ...string) {
+		tokens, raw := claudeTokens(g, 1)
+		requestID := g.newRequestID()
+		g.request(&reqlogdb.Record{Time: t, Duration: latency + 8*time.Millisecond, RequestID: requestID, Method: "POST", URL: "/v1/messages",
+			Status: 200, Model: model, KeyHash: keyHash, Headers: hdr, Body: []byte(body), Response: anthropicSSE(model, tokens, blocks...)})
+		g.call(&reqlogdb.Call{Time: t.Add(3 * time.Millisecond), RequestID: requestID, SessionID: session, KeyHash: keyHash, Model: model,
+			Provider: "claude", Stream: true, Tokens: tokens, Latency: latency, TTFT: latency / 4}, raw)
+		t = t.Add(3*time.Millisecond + latency + 100*time.Millisecond)
+	}
+	turn := func(messages []string) string {
+		return `{"model":` + q(model) + `,"messages":[` + strings.Join(messages, ",") + `],"system":` + claudeSystem + `,"tools":` + tools +
+			`,"thinking":` + thinking + `,"max_tokens":32000,"stream":true}`
+	}
+	side := func(n int) { g.expected.ClaudeCode.Side = append(g.expected.ClaudeCode.Side, n) }
+
+	titlePrompt := "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\n" + opened + " " + prompt1 +
+		"\n</session>\n\nWrite the title in the predominant language of the session."
+	side(1)
+	add(small, `{"model":`+q(small)+`,"messages":[`+msg("user", text(titlePrompt))+`],"system":`+claudeSystem+
+		`,"max_tokens":32000,"output_config":`+titleFormat+`,"stream":true}`, 900*time.Millisecond, text(`{"title":"Dark mode toggle"}`))
+
+	history := []string{
+		msg("user", text("<system-reminder>\nThe fixture's first synthetic reminder.\n</system-reminder>"),
+			text("<system-reminder>\nThe fixture's second synthetic reminder.\n</system-reminder>"), text(opened), text(prompt1)),
+		msg("system", text("# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /Users/fixture/synthetic-app")),
+	}
+	add(model, turn(history), 6*time.Second, text(reply1))
+	history = append(history, msg("assistant", text(reply1)))
+
+	side(3)
+	add(model, turn(append(slices.Clone(history), msg("user", text(suggestion)))), 1500*time.Millisecond, text("Now add a test for the toggle."))
+	t = t.Add(40 * time.Second)
+
+	fetch := `{"type":"tool_use","id":"toolu_fixture_cc_fetch","name":"WebFetch","input":` + fetchInput + `}`
+	history = append(history, msg("user", text(prompt2)))
+	add(model, turn(history), 4*time.Second, text(reply2), fetch)
+
+	side(5)
+	add(small, `{"model":`+q(small)+`,"messages":[`+msg("user", text("Web page content:\n---\nThe synthetic style guide: dark themes use slate tones.\n---\n\n"+
+		"Which colors does the guide use for dark themes?"))+`],"system":`+claudeSystem+`,"tools":[],"max_tokens":8192,"stream":true}`,
+		1200*time.Millisecond, text(summary))
+
+	history = append(history, msg("assistant", text(reply2), fetch),
+		msg("user", `{"type":"tool_result","tool_use_id":"toolu_fixture_cc_fetch","content":`+q(summary)+`}`))
+	add(model, turn(history), 5*time.Second, text(reply3))
+	history = append(history, msg("assistant", text(reply3)))
+
+	side(7)
+	add(model, turn(append(history, msg("user", text(suggestion)))), 1500*time.Millisecond, text("Commit the dark mode change."))
+
+	cc := &g.expected.ClaudeCode
+	cc.Session, cc.Calls = session, 7
+	cc.Messages = []Message{{"user", prompt1}, {"assistant", reply1}, {"user", prompt2}, {"assistant", reply2}, {"assistant", reply3}}
+	cc.FirstPrompt, cc.LastReply = prompt1, reply3
+	cc.Pages = []Page{
+		{From: 4, NewInput: []Item{{Kind: "assistant_text", Text: reply1}, {Kind: "user_text", Text: prompt2}}},
+		{From: 6, NewInput: []Item{{Kind: "assistant_text", Text: reply2}, {Kind: "tool_call", Name: "WebFetch", Text: fetchInput},
+			{Kind: "tool_result", Text: summary}}},
+	}
 }
 
 // sideCall adds a one-call thread of claude-haiku-5-5, as a client makes for a
