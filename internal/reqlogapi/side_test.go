@@ -2,10 +2,13 @@ package reqlogapi
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/reqlogapi/fixture"
 )
 
 // TestClaudeCodeSideRequests: the fixture's Claude Code thread holds a title
@@ -15,8 +18,21 @@ import (
 // that starts right after a side request compares with the last real turn.
 func TestClaudeCodeSideRequests(t *testing.T) {
 	srv, exp := newTestServer(t)
-	h := srv.Handler()
-	cc := exp.ClaudeCode
+	checkMessagesThread(t, srv.Handler(), exp.ClaudeCode)
+}
+
+// TestSideRequestsOnlyFromClaudeCode: a tool-less Messages thread from another
+// client (curl) has no side requests: it keeps its messages, its previews and
+// each turn's new input.
+func TestSideRequestsOnlyFromClaudeCode(t *testing.T) {
+	srv, exp := newTestServer(t)
+	checkMessagesThread(t, srv.Handler(), exp.PlainMessages)
+}
+
+// checkMessagesThread compares a fixture thread's messages, previews, side
+// turns and one-turn pages with its expected answers.
+func checkMessagesThread(t *testing.T, h http.Handler, cc fixture.CCExpect) {
+	t.Helper()
 	base := "/v1/threads/" + cc.Session
 
 	var msgs MessagesPage

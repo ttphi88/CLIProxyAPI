@@ -89,10 +89,12 @@ type Expected struct {
 	LongSession    string      `json:"long_session"`
 	LongCalls      int         `json:"long_calls"`
 	ClaudeCode     CCExpect    `json:"claude_code"`
+	PlainMessages  CCExpect    `json:"plain_messages"` // a tool-less Messages thread from another client: no side requests
 }
 
-// CCExpect is the fixture's Claude Code thread, whose side requests (a title,
-// prompt suggestions, a WebFetch summary) share the main session id.
+// CCExpect is a Messages thread's answers: the fixture's Claude Code thread,
+// whose side requests (a title, prompt suggestions, a WebFetch summary) share
+// the main session id, or another client's thread with none.
 type CCExpect struct {
 	Session     string    `json:"session"`
 	Calls       int       `json:"calls"`
@@ -235,6 +237,7 @@ func (g *gen) traffic() {
 
 	g.backfillEvents(a.Add(-20*24*time.Hour), 25)
 	g.claudeCodeThread(TeamA, a.Add(-5*time.Hour))
+	g.plainMessagesThread(TeamB, a.Add(-4*time.Hour))
 	g.expected.Requests = len(g.records)
 	g.expected.Calls = len(g.calls)
 }
@@ -409,7 +412,7 @@ func (g *gen) claudeCodeThread(key string, start time.Time) {
 	)
 	session := g.newSession()
 	keyHash := reqlogdb.KeyHash(clientKey(key))
-	hdr := headers(clientKey(key), "X-Claude-Code-Session-Id", session)
+	hdr := withUserAgent(headers(clientKey(key), "X-Claude-Code-Session-Id", session), "claude-cli/2.1.0 (external, cli)")
 	text := func(s string) string { return `{"type":"text","text":` + q(s) + `}` }
 	msg := func(role string, blocks ...string) string {
 		return `{"role":"` + role + `","content":[` + strings.Join(blocks, ",") + `]}`
@@ -474,6 +477,44 @@ func (g *gen) claudeCodeThread(key string, start time.Time) {
 		{From: 6, NewInput: []Item{{Kind: "assistant_text", Text: reply2}, {Kind: "tool_call", Name: "WebFetch", Text: fetchInput},
 			{Kind: "tool_result", Text: summary}}},
 	}
+}
+
+func withUserAgent(h []byte, ua string) []byte {
+	return append(h[:len(h)-1], `,"User-Agent":`+q(ua)+`}`...)
+}
+
+// plainMessagesThread adds a thread of 3 tool-less /v1/messages calls from a
+// client that isn't Claude Code (curl, with a session header): no tools, like
+// Claude Code's title and WebFetch calls, yet every call is a real turn.
+func (g *gen) plainMessagesThread(key string, start time.Time) {
+	const model = "claude-opus-5-5"
+	session := g.newSession()
+	keyHash := reqlogdb.KeyHash(clientKey(key))
+	hdr := withUserAgent(headers(clientKey(key), "X-Session-Id", session), "curl/8.7.1")
+	prompt := func(i int) string { return fmt.Sprintf("Synthetic chat prompt %d.", i) }
+	reply := func(i int) string { return fmt.Sprintf("Synthetic chat reply %d.", i) }
+	var history []string
+	pe := &g.expected.PlainMessages
+	t := start
+	for i := 0; i < 3; i++ {
+		history = append(history, `{"role":"user","content":`+q(prompt(i))+`}`)
+		body := `{"model":` + q(model) + `,"max_tokens":1024,"stream":true,"messages":[` + strings.Join(history, ",") + `]}`
+		tokens, raw := claudeTokens(g, i)
+		requestID := g.newRequestID()
+		latency := 2 * time.Second
+		g.request(&reqlogdb.Record{Time: t, Duration: latency + 8*time.Millisecond, RequestID: requestID, Method: "POST", URL: "/v1/messages",
+			Status: 200, Model: model, KeyHash: keyHash, Headers: hdr, Body: []byte(body),
+			Response: anthropicSSE(model, tokens, `{"type":"text","text":`+q(reply(i))+`}`)})
+		g.call(&reqlogdb.Call{Time: t.Add(3 * time.Millisecond), RequestID: requestID, SessionID: session, KeyHash: keyHash, Model: model,
+			Provider: "claude", Stream: true, Tokens: tokens, Latency: latency, TTFT: latency / 4}, raw)
+		history = append(history, `{"role":"assistant","content":[{"type":"text","text":`+q(reply(i))+`}]}`)
+		pe.Messages = append(pe.Messages, Message{"user", prompt(i)}, Message{"assistant", reply(i)})
+		if i > 0 {
+			pe.Pages = append(pe.Pages, Page{From: i + 1, NewInput: []Item{{Kind: "assistant_text", Text: reply(i - 1)}, {Kind: "user_text", Text: prompt(i)}}})
+		}
+		t = t.Add(latency + 30*time.Second)
+	}
+	pe.Session, pe.Calls, pe.FirstPrompt, pe.LastReply = session, 3, prompt(0), reply(2)
 }
 
 // sideCall adds a one-call thread of claude-haiku-5-5, as a client makes for a
