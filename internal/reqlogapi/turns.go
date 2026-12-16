@@ -51,10 +51,10 @@ func (s *Server) turns(ctx context.Context, req TurnsRequest) (TurnsPage, error)
 	}
 	// New input is read against the last real turn before the call, so a turn
 	// after a side request still shows what the person added. Before the page,
-	// look back past side requests to it.
+	// look back past up to maxLookBack side requests to it.
 	var base []reqlogdb.StoredPart
 	var prevRow RowID
-	for i := start - 1; i >= 0; i-- {
+	for i := start - 1; i >= max(start-1-maxLookBack, 0); i-- {
 		before, errLoad := s.loadCalls(ctx, calls[i:i+1])
 		if errLoad != nil {
 			return TurnsPage{}, errLoad
@@ -141,7 +141,7 @@ func (s *Server) loadCalls(ctx context.Context, calls []threadCall) ([]loadedCal
 			lc.format, lc.hasFormat = formatFor(lc.meta.Method, lc.meta.URL)
 		}
 		if lc.hasFormat && lc.format.name == anthropicMessages.name {
-			if lc.side, err = s.claudeCodeSide(ctx, lc.parts); err != nil {
+			if lc.side, err = s.claudeCodeSide(ctx, tc.row, lc.parts); err != nil {
 				return nil, err
 			}
 		}
@@ -161,32 +161,44 @@ var emptyTools = func() (h reqlogdb.PartHash) {
 // requests.
 const suggestionMarker = "[SUGGESTION MODE:"
 
-// claudeCodeSide reports whether a Messages request is a side request that
-// Claude Code sends under the thread's session id: a title or WebFetch
+// maxLookBack bounds how many side requests before a page are skipped to find
+// the last real turn; past it the page's first turn has no base.
+const maxLookBack = 10
+
+// claudeCodeSide reports whether a Messages request row is a side request
+// that Claude Code sends under the thread's session id: a title or WebFetch
 // summary, which sends no tools or tools [], or a prompt suggestion, whose
-// last message's last user text starts with suggestionMarker. Real turns
-// always send tools. The tools part is judged by its hash; only the last
-// message is read.
-func (s *Server) claudeCodeSide(ctx context.Context, parts []reqlogdb.StoredPart) (bool, error) {
-	tools := partsOf(parts, "tools")
-	if len(tools) == 0 || tools[0].Hash == emptyTools {
-		return true, nil
-	}
-	messages := partsOf(parts, "messages")
-	if len(messages) == 0 {
-		return false, nil
-	}
-	data, err := s.store.PartData(ctx, messages[len(messages)-1].Hash)
-	if err != nil {
-		return false, err
-	}
-	var last string
-	for _, it := range anthropicMessage(ojson.ParseBytes(data)) {
-		if it.Kind == ItemUserText {
-			last = it.Text
+// last message's last user text starts with suggestionMarker. Claude Code's
+// real turns always send tools; other clients may not, so a candidate counts
+// only when its headers show Claude Code. The tools part is judged by its
+// hash; only the last message and, for a candidate, the headers are read.
+func (s *Server) claudeCodeSide(ctx context.Context, row RowID, parts []reqlogdb.StoredPart) (bool, error) {
+	if tools := partsOf(parts, "tools"); len(tools) > 0 && tools[0].Hash != emptyTools {
+		messages := partsOf(parts, "messages")
+		if len(messages) == 0 {
+			return false, nil
+		}
+		data, err := s.store.PartData(ctx, messages[len(messages)-1].Hash)
+		if err != nil {
+			return false, err
+		}
+		var last string
+		for _, it := range anthropicMessage(ojson.ParseBytes(data)) {
+			if it.Kind == ItemUserText {
+				last = it.Text
+			}
+		}
+		if !strings.HasPrefix(strings.TrimSpace(last), suggestionMarker) {
+			return false, nil
 		}
 	}
-	return strings.HasPrefix(strings.TrimSpace(last), suggestionMarker), nil
+	headers, err := s.store.Content(ctx, int64(row), string(PartHeaders))
+	if err != nil {
+		return false, fmt.Errorf("request row %d: %w", row, err)
+	}
+	// CPA stores the headers as one JSON object with canonical names.
+	h := ojson.ParseBytes(headers)
+	return strings.HasPrefix(h.Get("User-Agent").String(), "claude-cli/") || h.Get("X-Claude-Code-Session-Id").Exists(), nil
 }
 
 // turnContent reads a turn's new input and output, each item cut to
