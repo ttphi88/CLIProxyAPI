@@ -199,13 +199,16 @@ func (s *Server) keyNameMap() map[string]string {
 }
 
 // preview fills a thread's first prompt and working directory from its first
-// turns, and its last reply from its last turns.
+// turns, and its last reply from its last turns. Side requests are skipped.
 func (s *Server) preview(ctx context.Context, r *ThreadRow) error {
 	head, err := s.turns(ctx, TurnsRequest{Session: r.Session, From: 1, Limit: previewTurns, ItemChars: 4000})
 	if err != nil {
 		return err
 	}
 	for _, t := range head.Turns {
+		if t.Side {
+			continue
+		}
 		for _, it := range t.NewInput {
 			if r.Workdir == nil && it.Kind == ItemContext {
 				r.Workdir = workdirOf(it.Text)
@@ -224,6 +227,9 @@ func (s *Server) preview(ctx context.Context, r *ThreadRow) error {
 		}
 	}
 	for _, t := range tail.Turns {
+		if t.Side {
+			continue
+		}
 		for _, it := range t.Output {
 			if it.Kind == ItemAssistantText && strings.TrimSpace(it.Text) != "" {
 				r.LastReply = cutText(strings.TrimSpace(it.Text), previewChars)
@@ -318,8 +324,8 @@ func (s *Server) handleMessages(c *gin.Context) {
 
 // messages reads a page of turns and keeps only the person's prompts (user
 // text of each turn's new input) and the assistant's text replies (its
-// output). New input echoes the previous turn's output, so the two never
-// repeat each other.
+// output). New input echoes the last real turn's output, so the two never
+// repeat each other. Side requests are skipped.
 func (s *Server) messages(ctx context.Context, req MessagesRequest) (MessagesPage, error) {
 	turns, err := s.turns(ctx, TurnsRequest{Session: req.Session, From: req.From, Limit: req.Limit, ItemChars: math.MaxInt32})
 	if err != nil {
@@ -330,6 +336,9 @@ func (s *Server) messages(ctx context.Context, req MessagesRequest) (MessagesPag
 		return MessagesPage{}, err
 	}
 	for _, t := range turns.Turns {
+		if t.Side {
+			continue
+		}
 		for _, it := range t.NewInput {
 			if it.Kind != ItemUserText {
 				continue
