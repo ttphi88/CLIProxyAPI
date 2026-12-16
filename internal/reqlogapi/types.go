@@ -82,8 +82,9 @@ type Turn struct {
 	GapKind      GapKind   `json:"gap_kind"`
 	InputTokens  int64     `json:"input_tokens"`
 	OutputTokens int64     `json:"output_tokens"`
-	NewInput     []Item    `json:"new_input"` // only the input items the previous turn didn't send
+	NewInput     []Item    `json:"new_input"` // only the input items the last real turn before it didn't send
 	Output       []Item    `json:"output"`
+	Side         bool      `json:"side,omitempty"` // a side request: Claude Code's title, prompt suggestion or WebFetch summary
 }
 
 // TurnsPage is the response of /v1/threads/{session_id}/turns.

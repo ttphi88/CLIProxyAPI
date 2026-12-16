@@ -72,6 +72,8 @@ A thread with one call is usually a side call that a client makes on its own, su
 
 SQL returns NULL for content; read it with the turns endpoint or `/v1/requests/{id}/{part}`. Turn items have a `kind`: `user_text`, `assistant_text`, `tool_call`, `tool_result`, `reasoning`, `context` or `other`. `context` is text the client adds to the person's message, such as Claude Code's `<system-reminder>` blocks or Codex's `<environment_context>`, and system or developer messages. Each turn has `gap_before_ms`, the time since the previous turn ended, and `gap_kind`: `tool` when the turn starts with tool results, `user` when it starts with a user message.
 
+Claude Code also sends side requests under the conversation's session id: the title, prompt suggestions and WebFetch summaries. The turns endpoint lists them with `"side": true`: a Messages call with no `tools` or `tools: []`, or whose last user text starts with `[SUGGESTION MODE:`. A turn's `new_input` is what it adds to the last turn that isn't a side request, so side requests never hide a prompt. The messages endpoint and the previews of `/v1/threads` leave side requests out.
+
 ## Recipes
 
 Keys and their calls in the last 7 days. One person can have several keys, such as one per machine, so look for theirs by name here first:

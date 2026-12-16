@@ -16,11 +16,11 @@ type format struct {
 	name string
 	// matches reports whether a request row (method, URL) uses this format.
 	matches func(method, url string) bool
-	// newInput picks the parts of cur that the previous turn didn't send: by
-	// position (parts past prev's count), not by hash, because Claude Code
-	// moves cache_control markers on old messages. A shorter history
-	// (compaction) keeps only the last part; a Responses frame with
-	// previous_response_id is new as a whole.
+	// newInput picks the parts of cur that prev, the last real turn before it
+	// (side requests skipped), didn't send: by position (parts past prev's
+	// count), not by hash, because Claude Code moves cache_control markers on
+	// old messages. A shorter history (compaction) keeps only the last part; a
+	// Responses frame with previous_response_id is new as a whole.
 	newInput func(prev, cur []reqlogdb.StoredPart) []reqlogdb.StoredPart
 	// input reads one new part: key is the body key it came from.
 	input func(key string, data []byte) ([]Item, error)

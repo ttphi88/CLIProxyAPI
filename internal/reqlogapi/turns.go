@@ -2,6 +2,7 @@ package reqlogapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/reqlogdb"
 )
 
@@ -43,41 +45,41 @@ func (s *Server) turns(ctx context.Context, req TurnsRequest) (TurnsPage, error)
 	}
 	start := req.From - 1
 	end := min(start+req.Limit, total)
-	lo := max(start-1, 0) // the turn before the page, for new input
-	window := calls[lo:end]
-	metas, err := s.rowMetas(ctx, window)
+	window, err := s.loadCalls(ctx, calls[start:end])
 	if err != nil {
 		return TurnsPage{}, err
 	}
-	window = pairRows(window, metas)
-	byID := make(map[RowID]rowMeta, len(metas))
-	for _, m := range metas {
-		byID[m.ID] = m
+	// New input is read against the last real turn before the call, so a turn
+	// after a side request still shows what the person added. Before the page,
+	// look back past side requests to it.
+	var base []reqlogdb.StoredPart
+	var prevRow RowID
+	for i := start - 1; i >= 0; i-- {
+		before, errLoad := s.loadCalls(ctx, calls[i:i+1])
+		if errLoad != nil {
+			return TurnsPage{}, errLoad
+		}
+		if i == start-1 {
+			prevRow = before[0].row
+		}
+		if !before[0].side {
+			base = before[0].parts
+			break
+		}
 	}
 
 	page := TurnsPage{Session: req.Session, Total: total, Turns: []Turn{}}
 	if end < total {
 		page.Next = end + 1
 	}
-	var prevParts []reqlogdb.StoredPart
-	var prevRow RowID
-	for i := lo; i < end; i++ {
-		tc := window[i-lo]
-		var parts []reqlogdb.StoredPart
-		if tc.row != 0 {
-			if parts, err = s.store.Parts(ctx, int64(tc.row)); err != nil {
-				return TurnsPage{}, err
-			}
-		}
-		if i < start {
-			prevParts, prevRow = parts, tc.row
-			continue
-		}
+	for j, lc := range window {
+		i := start + j
+		tc := lc.threadCall
 		turn := Turn{
 			N: i + 1, CallID: tc.id, Row: tc.row, Time: tc.call.Time.UTC(), Model: tc.call.Model,
 			LatencyMS: tc.call.Latency.Milliseconds(), TTFTMS: tc.call.TTFT.Milliseconds(),
 			InputTokens: tc.call.Tokens.Input, OutputTokens: tc.call.Tokens.Output,
-			GapKind: GapUnknown, NewInput: []Item{}, Output: []Item{},
+			GapKind: GapUnknown, NewInput: []Item{}, Output: []Item{}, Side: lc.side,
 		}
 		if tc.call.Failed {
 			turn.Status = tc.call.FailStatus
@@ -86,21 +88,105 @@ func (s *Server) turns(ctx context.Context, req TurnsRequest) (TurnsPage, error)
 			prev := calls[i-1].call
 			turn.GapMS = max(tc.call.Time.Sub(prev.Time.Add(prev.Latency)).Milliseconds(), 0)
 		}
-		meta, paired := byID[tc.row]
-		if paired {
-			turn.Status = meta.Status
+		if lc.paired {
+			turn.Status = lc.meta.Status
 		}
 		// A second call on the same row (a retry) adds no content of its own.
-		if f, ok := formatFor(meta.Method, meta.URL); paired && ok && tc.row != prevRow {
-			if turn.NewInput, turn.Output, err = s.turnContent(ctx, f, tc.row, prevParts, parts, req.ItemChars); err != nil {
+		if lc.hasFormat && tc.row != prevRow {
+			if turn.NewInput, turn.Output, err = s.turnContent(ctx, lc.format, tc.row, base, lc.parts, req.ItemChars); err != nil {
 				return TurnsPage{}, err
 			}
 			turn.GapKind = gapKind(turn.NewInput)
 		}
 		page.Turns = append(page.Turns, turn)
-		prevParts, prevRow = parts, tc.row
+		if !lc.side {
+			base = lc.parts
+		}
+		prevRow = tc.row
 	}
 	return page, nil
+}
+
+// loadedCall is a thread call with its request row's metadata, format and
+// body parts, and whether it is a side request.
+type loadedCall struct {
+	threadCall
+	meta      rowMeta
+	paired    bool // a request row matched
+	format    format
+	hasFormat bool // paired, and the row's format is known
+	parts     []reqlogdb.StoredPart
+	side      bool
+}
+
+// loadCalls pairs calls with their request rows and reads each row's parts.
+func (s *Server) loadCalls(ctx context.Context, calls []threadCall) ([]loadedCall, error) {
+	metas, err := s.rowMetas(ctx, calls)
+	if err != nil {
+		return nil, err
+	}
+	calls = pairRows(calls, metas)
+	byID := make(map[RowID]rowMeta, len(metas))
+	for _, m := range metas {
+		byID[m.ID] = m
+	}
+	out := make([]loadedCall, len(calls))
+	for i, tc := range calls {
+		lc := loadedCall{threadCall: tc}
+		lc.meta, lc.paired = byID[tc.row]
+		if lc.paired {
+			if lc.parts, err = s.store.Parts(ctx, int64(tc.row)); err != nil {
+				return nil, err
+			}
+			lc.format, lc.hasFormat = formatFor(lc.meta.Method, lc.meta.URL)
+		}
+		if lc.hasFormat && lc.format.name == anthropicMessages.name {
+			if lc.side, err = s.claudeCodeSide(ctx, lc.parts); err != nil {
+				return nil, err
+			}
+		}
+		out[i] = lc
+	}
+	return out, nil
+}
+
+// emptyTools is the stored hash of a "tools": [] part.
+var emptyTools = func() (h reqlogdb.PartHash) {
+	sum := sha256.Sum256([]byte("[]"))
+	copy(h[:], sum[:])
+	return h
+}()
+
+// suggestionMarker starts the user text of Claude Code's prompt suggestion
+// requests.
+const suggestionMarker = "[SUGGESTION MODE:"
+
+// claudeCodeSide reports whether a Messages request is a side request that
+// Claude Code sends under the thread's session id: a title or WebFetch
+// summary, which sends no tools or tools [], or a prompt suggestion, whose
+// last message's last user text starts with suggestionMarker. Real turns
+// always send tools. The tools part is judged by its hash; only the last
+// message is read.
+func (s *Server) claudeCodeSide(ctx context.Context, parts []reqlogdb.StoredPart) (bool, error) {
+	tools := partsOf(parts, "tools")
+	if len(tools) == 0 || tools[0].Hash == emptyTools {
+		return true, nil
+	}
+	messages := partsOf(parts, "messages")
+	if len(messages) == 0 {
+		return false, nil
+	}
+	data, err := s.store.PartData(ctx, messages[len(messages)-1].Hash)
+	if err != nil {
+		return false, err
+	}
+	var last string
+	for _, it := range anthropicMessage(ojson.ParseBytes(data)) {
+		if it.Kind == ItemUserText {
+			last = it.Text
+		}
+	}
+	return strings.HasPrefix(strings.TrimSpace(last), suggestionMarker), nil
 }
 
 // turnContent reads a turn's new input and output, each item cut to
