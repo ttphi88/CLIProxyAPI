@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keypolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -44,15 +45,25 @@ func refusedStream(msg *interfaces.ErrorMessage) (<-chan []byte, <-chan *interfa
 	return nil, errChan
 }
 
-// keyPolicyRefusal replaces CPA's "no account" error with 429
-// key_reserve_exhausted when the key's reserve blocked the accounts that could
-// serve the request. format is the SourceFormat of the options the selection
-// ran with.
-func keyPolicyRefusal(gate *keypolicy.Gate, errMsg *interfaces.ErrorMessage, err error, format sdktranslator.Format, providers []string, model string) *interfaces.ErrorMessage {
-	if refusal := gate.Refusal(err, format, providers, model); refusal != nil {
-		return refusal
+// keyPolicyRefusal replaces CPA's "no account" error with a 429 when the
+// key's reserve blocked the accounts that could serve the request. format is
+// the SourceFormat of the options the selection ran with. The refusal drops
+// the key's limit headers that spend admission wrote: they would show the
+// key's weekly spend as the reason, and Claude Code would hide the message.
+func keyPolicyRefusal(ctx context.Context, gate *keypolicy.Gate, errMsg *interfaces.ErrorMessage, err error, format sdktranslator.Format, providers []string, model string) *interfaces.ErrorMessage {
+	refusal := gate.Refusal(err, format, providers, model)
+	if refusal == nil {
+		return errMsg
 	}
-	return errMsg
+	if ginCtx := ginFrom(ctx); ginCtx != nil {
+		header := ginCtx.Writer.Header()
+		for name := range header {
+			if keyspend.HeaderFamily(name) != keyspend.FamilyNone {
+				header.Del(name)
+			}
+		}
+	}
+	return refusal
 }
 
 // filterModelListForKey hides the models the client key may not call.

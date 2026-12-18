@@ -5,8 +5,9 @@
 //
 // Each base URL path prefix is one fake account: /a/v1/... is account "a", /v1/...
 // is "default". POST /_mock/quota?account=a&used=85&reset_at=<unix> makes that
-// account's responses carry Codex weekly quota headers; GET /_mock/requests
-// returns how many upstream requests the mock has received.
+// account's responses carry Codex weekly quota headers, and &used_5h=47&reset_5h_at=<unix>
+// adds the five-hour window; GET /_mock/requests returns how many upstream
+// requests the mock has received.
 //
 // A POST to .../messages is a Claude account: a body containing "verify-limit"
 // gets 429 rate_limit_error with the account's anthropic-ratelimit-unified-*
@@ -245,6 +246,11 @@ func setQuota(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Codex-Primary-Used-Percent", q.Get("used"))
 	h.Set("X-Codex-Primary-Window-Minutes", "10080")
 	h.Set("X-Codex-Primary-Reset-At", q.Get("reset_at"))
+	if used5h := q.Get("used_5h"); used5h != "" {
+		h.Set("X-Codex-Secondary-Used-Percent", used5h)
+		h.Set("X-Codex-Secondary-Window-Minutes", "300")
+		h.Set("X-Codex-Secondary-Reset-At", q.Get("reset_5h_at"))
+	}
 	mu.Lock()
 	quota[q.Get("account")] = h
 	mu.Unlock()

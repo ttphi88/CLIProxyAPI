@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keypolicy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -256,8 +257,9 @@ func escapeJSONPath(name string) string {
 
 // KeySpendErrorMessage gives a Responses WebSocket error event of a capped
 // socket (keySpendCapped) the key's Codex headers in place of the account's.
+// A reserve refusal keeps its own: the blocked account's windows.
 func (h *BaseAPIHandler) KeySpendErrorMessage(c *gin.Context, errMsg *interfaces.ErrorMessage) *interfaces.ErrorMessage {
-	if c == nil || c.Request == nil || errMsg == nil {
+	if c == nil || c.Request == nil || errMsg == nil || keypolicy.IsReserveRefusal(errMsg.Error) {
 		return errMsg
 	}
 	apiKey := coreusage.APIKeyFromContext(c.Request.Context())

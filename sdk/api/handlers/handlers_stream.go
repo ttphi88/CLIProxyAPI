@@ -640,7 +640,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
-		errMsg = keyPolicyRefusal(keyGate, errMsg, err, opts.SourceFormat, providers, normalizedModel) // fork: client-key policy
+		errMsg = keyPolicyRefusal(ctx, keyGate, errMsg, err, opts.SourceFormat, providers, normalizedModel) // fork: client-key policy
 		lifecycle.completeError(ctx, errMsg)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
@@ -906,7 +906,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				bootstrapErr = originalBootstrapErr
 			} else {
 				bootstrapErr = executionErrorMessage(enrichAuthSelectionError(retryErr, providers, normalizedModel))
-				bootstrapErr = keyPolicyRefusal(keyGate, bootstrapErr, retryErr, opts.SourceFormat, providers, normalizedModel) // fork: client-key policy
+				bootstrapErr = keyPolicyRefusal(ctx, keyGate, bootstrapErr, retryErr, opts.SourceFormat, providers, normalizedModel) // fork: client-key policy
 			}
 			break
 		}

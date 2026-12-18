@@ -743,7 +743,7 @@ EOF
   curl -s -X POST "http://127.0.0.1:$MOCK/_mock/quota?account=a&used=85&reset_at=$reset_a" >/dev/null
   expect "a key without a policy gets 200 on account a, and CPA records its 85% weekly use" \
     kp_expect x1 "$KP_OWNER" kp-model-x 200 ""
-  expect "the 20%-reserve key gets 429 key_reserve_exhausted with Retry-After at account a's weekly reset" \
+  expect "the 20%-reserve key gets Codex's 429 spend_limit_reached with Retry-After and X-Codex-Secondary-Reset-At at account a's weekly reset" \
     kp_reserve_refused x2 kp-model-x "$reset_a"
   expect "a key without a policy still gets 200 on that account" kp_expect x3 "$KP_OWNER" kp-model-x 200 ""
 
@@ -766,7 +766,7 @@ EOF
     failures=$((failures + 1))
     return
   fi
-  expect "after the restart, the 20%-reserve key gets 429 key_reserve_exhausted with Retry-After at account a's weekly reset" \
+  expect "after the restart, the 20%-reserve key gets Codex's 429 spend_limit_reached with Retry-After and X-Codex-Secondary-Reset-At at account a's weekly reset" \
     kp_reserve_refused x5 kp-model-x "$reset_a"
   expect "after the restart, the accounts view shows account a's weekly reading known at 15% left with its pre-restart observed_at" \
     kp_restored_reading
@@ -1383,15 +1383,20 @@ kp_codex_list() {
   test "$code" = 200 && [[ $x == *'"visibility":"list"'* && $y == *'"visibility":"hide"'* ]]
 }
 
-# kp_reserve_refused <name> <model> <unix reset>: 429 key_reserve_exhausted with
-# Retry-After pointing at the reset (within 30 s).
+# kp_reserve_refused <name> <model> <unix reset>: on /v1/responses, Codex's
+# 429 usage_limit_reached with code spend_limit_reached (the shape Codex shows
+# and never retries), Retry-After pointing at the reset (within 30 s), the
+# account's weekly reset in X-Codex-Secondary-Reset-At and "Try again at" in
+# the message.
 kp_reserve_refused() {
-  kp_expect "$1" "$KP_RESERVE" "$2" 429 key_reserve_exhausted || return 1
-  local ra want
+  kp_expect "$1" "$KP_RESERVE" "$2" 429 spend_limit_reached || return 1
+  local ra want weekly
   ra=$(grep -i '^retry-after:' "$OUT/kp-$1.headers" | tr -dc '0-9')
+  weekly=$(grep -i '^x-codex-secondary-reset-at:' "$OUT/kp-$1.headers" | tr -dc '0-9')
   want=$(($3 - $(date +%s)))
-  echo "kp_reserve_refused $1: Retry-After $ra, want about $want"
-  [[ -n $ra ]] && ((ra >= want - 30 && ra <= want + 30))
+  echo "kp_reserve_refused $1: Retry-After $ra, want about $want; X-Codex-Secondary-Reset-At $weekly, want $3"
+  [[ -n $ra ]] && ((ra >= want - 30 && ra <= want + 30)) && [[ $weekly == "$3" ]] &&
+    grep -q '"type":"usage_limit_reached"' "$OUT/kp-$1.out" && grep -q 'Try again at' "$OUT/kp-$1.out"
 }
 
 # kp_accounts <name>: GET the reserve key's accounts view and write it to

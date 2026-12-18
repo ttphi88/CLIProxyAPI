@@ -279,6 +279,34 @@ func TestKeyPolicyRefusesARepeatedModelField(t *testing.T) {
 	}
 }
 
+// TestKeyPolicyReserveRefusalDropsKeyLimitHeaders: spend admission wrote the
+// key's limit headers before the account pick; the reserve refusal removes
+// them, because Claude Code shows such headers as the reason and hides the
+// refusal's message. Other headers stay.
+func TestKeyPolicyReserveRefusalDropsKeyLimitHeaders(t *testing.T) {
+	handler, _, _ := newKeyPolicyHandler(t, 15)
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	header := ginCtx.Writer.Header()
+	header.Set("Anthropic-Ratelimit-Unified-7d-Reset", "1")
+	header.Set("Anthropic-Ratelimit-Unified-Status", "allowed")
+	header.Set("X-Codex-Secondary-Reset-At", "1")
+	header.Set("X-Request-Id", "kept")
+	ctx := context.WithValue(coreusage.WithAPIKey(context.Background(), keyPolicyGuest), "gin", ginCtx)
+	_, _, errMsg := handler.ExecuteWithAuthManager(ctx, "claude", keyPolicyModel, []byte(`{"model":"`+keyPolicyModel+`"}`), "")
+	if code := refusalCode(t, errMsg); code != "key_reserve_exhausted" {
+		t.Fatalf("code = %q, want key_reserve_exhausted", code)
+	}
+	for _, name := range []string{"Anthropic-Ratelimit-Unified-7d-Reset", "Anthropic-Ratelimit-Unified-Status", "X-Codex-Secondary-Reset-At"} {
+		if header.Get(name) != "" {
+			t.Fatalf("%s = %q after the refusal, want it gone", name, header.Get(name))
+		}
+	}
+	if header.Get("X-Request-Id") != "kept" {
+		t.Fatal("the refusal removed a header outside the limit families")
+	}
+}
+
 // TestKeyPolicyDecisionsReserveAnswers429: the decisions selector reports
 // model_not_found when no account was eligible, including when the reserve
 // excluded the only decisions-capable one (review r1, F6).

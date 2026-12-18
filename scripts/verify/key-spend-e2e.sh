@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Phi's fork: prove with the real Codex and Claude Code CLIs that a client key
-# at its weekly spend limit gets each client's own usage-limit error.
+# at its weekly spend limit gets each client's own usage-limit error, and that
+# a key refused by its reserve sees the reserve refusal's message.
 #
 # Usage: scripts/verify/key-spend-e2e.sh <path to codex> <path to claude>
 #
@@ -14,6 +15,15 @@
 #     which fails the run: a client that retries the refusal never finishes.
 #   - `claude -p` must exit non-zero and print the 429 with the key's
 #     weekly-limit message.
+# Then the only account reports 85% of its week and 47% of its five hours
+# used, and a second key with a 20% weekly reserve and a $50 weekly limit runs
+# each client once; CPA refuses it before any upstream call:
+#   - `codex exec` must exit non-zero after one POST /v1/responses, printing
+#     the refusal's message with the account's weekly and five-hour windows.
+#   - `claude -p` in OAuth mode (CLAUDE_CODE_OAUTH_TOKEN, as Claude Code in
+#     VS Code runs) must exit non-zero, printing the same message. With the
+#     key's limit headers on the refusal, it would show "You've hit your
+#     weekly limit" with the key's reset instead.
 # The mock upstream must receive nothing from either client. Both clients
 # reach nothing else: HOME, CODEX_HOME and CLAUDE_CONFIG_DIR are temporary,
 # the key is a fake one only this proxy knows, and their HTTP(S) proxy points
@@ -24,6 +34,7 @@
 set -euo pipefail
 
 CLIENT_KEY=verify-e2e-capped-key
+RESERVE_KEY=verify-e2e-reserve-key
 OWNER_KEY=verify-e2e-owner-key # no policy; an empty key list would leave access unconfigured
 UPSTREAM_KEY=verify-upstream-key
 MGMT_KEY=verify-management-key
@@ -106,12 +117,27 @@ EOF
   code=$(curl -sS -o "$OUT/wham.json" -w '%{http_code}' -H "Authorization: Bearer $CLIENT_KEY" "http://127.0.0.1:$PORT/backend-api/wham/usage")
   echo "the key's usage: $(cat "$OUT/wham.json")"
   grep -q '"limit_reached":true' "$OUT/wham.json" || fail "the key is not at its limit (see $OUT/wham.json)"
+
+  # The reserve: a key without a policy makes one call, so CPA records the
+  # account's readings.
+  local now
+  now=$(date +%s)
+  curl -s -X POST "$MOCK/_mock/quota?account=default&used=85&reset_at=$((now + 2 * 86400))&used_5h=47&reset_5h_at=$((now + 3 * 3600))" >/dev/null
+  code=$(curl -sS -o "$OUT/reading.out" -w '%{http_code}' -H "Authorization: Bearer $OWNER_KEY" -H 'Content-Type: application/json' \
+    --data-binary '{"model":"'$MODEL'","input":"read the quota"}' "http://127.0.0.1:$PORT/v1/responses")
+  [[ $code == 200 ]] || fail "the reading call answered $code (see $OUT/reading.out)"
+  code=$(mgmt create-reserve POST /key-policies/keys '{"key":"'"$RESERVE_KEY"'","policy":{"models":{"mode":"all"},"reserves":[{"window":"weekly","min_left_percent":20}],"weekly_limit":{"usd":50}}}')
+  [[ $code == 200 ]] || fail "creating the reserve key answered $code (see $OUT/create-reserve.out)"
+
   local mock_before
   mock_before=$(curl -s "$MOCK/_mock/requests")
 
   local failed=()
-  run_codex "$codex" || failed+=("$REASON")
-  run_claude "$claude" || failed+=("$REASON")
+  run_codex "$codex" spend "$CLIENT_KEY" "hit your usage limit" "try again at" || failed+=("$REASON")
+  run_claude "$claude" spend ANTHROPIC_API_KEY="$CLIENT_KEY" "(429)" "reached its weekly usage limit" || failed+=("$REASON")
+  local reserve=("no account is available to this API key" "15% of its weekly limit left" "53% of its five-hour limit left" "Try again at")
+  run_codex "$codex" reserve "$RESERVE_KEY" "${reserve[@]}" || failed+=("$REASON")
+  run_claude "$claude" reserve CLAUDE_CODE_OAUTH_TOKEN="$RESERVE_KEY" "${reserve[@]}" || failed+=("$REASON")
   local mock_after
   mock_after=$(curl -s "$MOCK/_mock/requests")
   if [[ $mock_before == "$mock_after" ]]; then
@@ -128,8 +154,12 @@ EOF
   echo "PASS (evidence: $OUT)"
 }
 
-# run_codex <codex>: one `codex exec` turn with the capped key over HTTP.
+# run_codex <codex> <name> <key> <text...>: one `codex exec` turn over HTTP
+# with the key. It must exit non-zero after exactly one POST /v1/responses
+# and print every text.
 run_codex() {
+  local codex=$1 name=$2 key=$3
+  shift 3
   cat >"$OUT/codex-home/config.toml" <<EOF
 model = "$MODEL"
 model_provider = "cpa-verify"
@@ -141,31 +171,38 @@ base_url = "http://127.0.0.1:$PORT/v1"
 wire_api = "responses"
 env_key = "CPA_VERIFY_CODEX_KEY"
 EOF
-  local before after status=0
+  local before after status=0 text log=$OUT/codex-$name.jsonl
   before=$(responses_posts)
-  (cd "$OUT/work" && limited env HOME="$OUT/home" CODEX_HOME="$OUT/codex-home" CPA_VERIFY_CODEX_KEY="$CLIENT_KEY" "${PROXY_ENV[@]}" \
-    "$1" exec --json --ephemeral --skip-git-repo-check -s read-only "Say hello." >"$OUT/codex.jsonl" 2>"$OUT/codex.stderr" </dev/null) || status=$?
+  (cd "$OUT/work" && limited env HOME="$OUT/home" CODEX_HOME="$OUT/codex-home" CPA_VERIFY_CODEX_KEY="$key" "${PROXY_ENV[@]}" \
+    "$codex" exec --json --ephemeral --skip-git-repo-check -s read-only "Say hello." >"$log" 2>"$OUT/codex-$name.stderr" </dev/null) || status=$?
   after=$(responses_posts)
-  echo "codex exit code: $status; POST /v1/responses during the run: $((after - before))"
-  echo "codex said: $(grep -ih 'usage limit' "$OUT/codex.jsonl" "$OUT/codex.stderr" | head -n 2)"
-  REASON="Codex exited $status (see $OUT/codex.jsonl and codex.stderr)"
+  echo "codex ($name) exit code: $status; POST /v1/responses during the run: $((after - before))"
+  echo "codex ($name) said: $(grep -h '"type":"error"' "$log" | head -n 1)"
+  REASON="Codex ($name) exited $status (see $log and codex-$name.stderr)"
   ((status != 0)) || return 1
-  REASON="Codex did not show its usage-limit message with the reset time (see $OUT/codex.jsonl)"
-  grep -qi "hit your usage limit" "$OUT/codex.jsonl" && grep -qi 'try again at' "$OUT/codex.jsonl" || return 1
-  REASON="Codex sent $((after - before)) POST /v1/responses, want 1 (it retried; see $OUT/cpa.log)"
+  for text in "$@"; do
+    REASON="Codex ($name) did not print \"$text\" (see $log)"
+    grep -qiF "$text" "$log" || return 1
+  done
+  REASON="Codex ($name) sent $((after - before)) POST /v1/responses, want 1 (it retried; see $OUT/cpa.log)"
   ((after - before == 1))
 }
 
-# run_claude <claude>: one `claude -p` prompt with the capped key.
+# run_claude <claude> <name> <NAME=key> <text...>: one `claude -p` prompt
+# with the key in the given variable. It must exit non-zero and print every text.
 run_claude() {
-  local status=0
+  local claude=$1 name=$2 auth=$3 status=0 text
+  shift 3
   (cd "$OUT/work" && limited env HOME="$OUT/home" CLAUDE_CONFIG_DIR="$OUT/claude-config" ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT" \
-    ANTHROPIC_API_KEY="$CLIENT_KEY" DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "${PROXY_ENV[@]}" \
-    "$1" -p --model "$MODEL" "Say hello." >"$OUT/claude.out" 2>"$OUT/claude.stderr" </dev/null) || status=$?
-  echo "claude exit code: $status; it printed: $(head -c 400 "$OUT/claude.out") $(head -c 400 "$OUT/claude.stderr")"
-  REASON="Claude Code did not print the 429 rate-limit error with the key's limit (exit $status; see $OUT/claude.out and claude.stderr)"
-  ((status != 0)) && cat "$OUT/claude.out" "$OUT/claude.stderr" | grep -qF '(429)' &&
-    cat "$OUT/claude.out" "$OUT/claude.stderr" | grep -qF 'reached its weekly usage limit'
+    "$auth" DISABLE_AUTOUPDATER=1 DISABLE_TELEMETRY=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "${PROXY_ENV[@]}" \
+    "$claude" -p --model "$MODEL" "Say hello." >"$OUT/claude-$name.out" 2>"$OUT/claude-$name.stderr" </dev/null) || status=$?
+  echo "claude ($name) exit code: $status; it printed: $(head -c 600 "$OUT/claude-$name.out") $(head -c 400 "$OUT/claude-$name.stderr")"
+  REASON="Claude Code ($name) exited $status (see $OUT/claude-$name.out and claude-$name.stderr)"
+  ((status != 0)) || return 1
+  for text in "$@"; do
+    REASON="Claude Code ($name) did not print \"$text\" (see $OUT/claude-$name.out and claude-$name.stderr)"
+    cat "$OUT/claude-$name.out" "$OUT/claude-$name.stderr" | grep -qF "$text" || return 1
+  done
 }
 
 # limited <command...>: run the command, killed after CLIENT_LIMIT seconds,

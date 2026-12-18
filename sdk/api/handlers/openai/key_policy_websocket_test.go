@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/keypolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/keyspend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -36,28 +37,43 @@ func TestResponsesWebsocketSendsKeyPolicyRefusals(t *testing.T) {
 	registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: allowed}, {ID: other}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 	reset := time.Now().Add(40 * time.Hour)
+	reset5h := time.Now().Add(2 * time.Hour)
 	quota := coreauth.QuotaState{ObservedAt: time.Now(), Signals: map[string]string{
-		"X-Codex-Primary-Used-Percent":   "85",
-		"X-Codex-Primary-Window-Minutes": "10080",
-		"X-Codex-Primary-Reset-At":       strconv.FormatInt(reset.Unix(), 10),
+		"X-Codex-Primary-Used-Percent":     "85",
+		"X-Codex-Primary-Window-Minutes":   "10080",
+		"X-Codex-Primary-Reset-At":         strconv.FormatInt(reset.Unix(), 10),
+		"X-Codex-Secondary-Used-Percent":   "47",
+		"X-Codex-Secondary-Window-Minutes": "300",
+		"X-Codex-Secondary-Reset-At":       strconv.FormatInt(reset5h.Unix(), 10),
 	}}
 	if _, err := manager.Register(context.Background(), &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusActive, Quota: quota}); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "key-policies.json")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "key-policies.json")
 	if err := os.WriteFile(path, []byte(`{"schema":1,"keys":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	store := keypolicy.OpenStore(path)
+	// A weekly spend limit makes the socket capped: its error events get the
+	// key's limit headers, except a reserve refusal's, which are the account's.
 	policy := keypolicy.Policy{
-		Models:   keypolicy.ModelRule{Mode: keypolicy.ModelsAllowlist, Allow: []string{allowed}},
-		Reserves: []keypolicy.Reserve{{Window: keypolicy.WindowWeekly, MinLeftPercent: 20}},
+		Models:      keypolicy.ModelRule{Mode: keypolicy.ModelsAllowlist, Allow: []string{allowed}},
+		Reserves:    []keypolicy.Reserve{{Window: keypolicy.WindowWeekly, MinLeftPercent: 20}},
+		WeeklyLimit: &keypolicy.WeeklyLimit{USD: 50},
 	}
 	if _, err := store.Put(keypolicy.PolicyID{Hash: keypolicy.HashKey(guest)}, policy, 0); err != nil {
 		t.Fatal(err)
 	}
+	meter, err := keyspend.Open(filepath.Join(dir, keyspend.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := meter.SetPrices(keyspend.PriceBookDoc{Version: "v1", Models: map[string]keyspend.ModelPrice{allowed: {}}}); err != nil {
+		t.Fatal(err)
+	}
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	base.KeyPolicy = keypolicy.NewEnforcer(store, nil)
+	base.KeyPolicy = keypolicy.NewEnforcer(store, nil).WithMeter(meter)
 	h := NewOpenAIResponsesAPIHandler(base)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -72,7 +88,7 @@ func TestResponsesWebsocketSendsKeyPolicyRefusals(t *testing.T) {
 		code   string
 	}{
 		other:   {http.StatusForbidden, "model_not_found"},
-		allowed: {http.StatusTooManyRequests, "key_reserve_exhausted"},
+		allowed: {http.StatusTooManyRequests, "spend_limit_reached"},
 	} {
 		t.Run(model, func(t *testing.T) {
 			conn, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses/ws", nil)
@@ -96,6 +112,26 @@ func TestResponsesWebsocketSendsKeyPolicyRefusals(t *testing.T) {
 			}
 			if got := ojson.GetBytesNoCopy(payload, "error.code").String(); got != want.code {
 				t.Fatalf("error.code = %q, want %q: %s", got, want.code, payload)
+			}
+			if model != allowed {
+				return
+			}
+			// Codex shows the message of usage_limit_reached with code
+			// spend_limit_reached, and the account's windows as the limits left.
+			if got := ojson.GetBytesNoCopy(payload, "error.type").String(); got != "usage_limit_reached" {
+				t.Fatalf("error.type = %q, want usage_limit_reached: %s", got, payload)
+			}
+			for name, value := range map[string]string{
+				"X-Codex-Secondary-Used-Percent":   "85",
+				"X-Codex-Secondary-Window-Minutes": "10080",
+				"X-Codex-Secondary-Reset-At":       strconv.FormatInt(reset.Unix(), 10),
+				"X-Codex-Primary-Used-Percent":     "47",
+				"X-Codex-Primary-Window-Minutes":   "300",
+				"X-Codex-Primary-Reset-At":         strconv.FormatInt(reset5h.Unix(), 10),
+			} {
+				if got := ojson.GetBytesNoCopy(payload, "headers."+name).String(); got != value {
+					t.Fatalf("headers.%s = %q, want %q: %s", name, got, value, payload)
+				}
 			}
 		})
 	}
