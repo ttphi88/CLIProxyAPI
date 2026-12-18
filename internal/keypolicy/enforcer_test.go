@@ -196,6 +196,19 @@ func (e retryAfterError) SafeResponseHeaders() http.Header {
 	return http.Header{"Retry-After": []string{e.after}}
 }
 
+func TestLocalTime(t *testing.T) {
+	saigon, err := time.LoadLocation("Asia/Ho_Chi_Minh")
+	if err != nil {
+		t.Skip("no time zone data:", err)
+	}
+	saved := time.Local
+	time.Local = saigon
+	defer func() { time.Local = saved }()
+	if got := localTime(time.Date(2026, 12, 19, 4, 32, 59, 0, time.UTC)); got != "2026-12-19 11:32 +07" {
+		t.Fatalf("localTime = %q, want 2026-12-19 11:32 +07", got)
+	}
+}
+
 func TestGateRefusal(t *testing.T) {
 	a, b, c, resetA := gateAccounts()
 	noAccount := &coreauth.Error{Code: "auth_not_found", Message: "no auth available"}
@@ -215,9 +228,52 @@ func TestGateRefusal(t *testing.T) {
 	if body.Error.Code != "key_reserve_exhausted" || !body.Error.Retryable || refusal.Headers.Get("Retry-After") != "151200" {
 		t.Fatalf("refusal = %+v Retry-After %q, want key_reserve_exhausted with Retry-After 151200", body, refusal.Headers.Get("Retry-After"))
 	}
-	if !strings.Contains(body.Error.Message, "1 account is at or below its 20% weekly reserve") ||
-		!strings.Contains(body.Error.Message, resetA.Format(time.RFC3339)) || strings.Contains(body.Error.Message, "claude-a") {
-		t.Fatalf("message %q must give the count, the reserve and the reset time, never account names", body.Error.Message)
+	wantMessage := "no account is available to this API key for gpt-6-luna: 1 account is at or below its 20% weekly reserve. " +
+		"That account has 15% of its weekly limit left until it resets at " + localTime(resetA) +
+		", and 100% of its five-hour limit left until it resets at " + localTime(testNow.Add(100*time.Hour)) +
+		". Try again at " + localTime(resetA) + "."
+	if body.Error.Message != wantMessage {
+		t.Fatalf("message\n%q\nwant\n%q", body.Error.Message, wantMessage)
+	}
+	if body.Error.Type != "rate_limit_error" || refusal.Headers.Get("X-Codex-Secondary-Reset-At") != "" || refusal.Addon != nil {
+		t.Fatalf("a chat completions refusal = %+v headers %v addon %v, want rate_limit_error without limit headers", body, refusal.Headers, refusal.Addon)
+	}
+	if !IsReserveRefusal(refusal.Error) || IsReserveRefusal(errors.New("x")) {
+		t.Fatal("IsReserveRefusal must report the reserve refusal only")
+	}
+
+	// Codex reads usage_limit_reached with code spend_limit_reached, shows the
+	// message and doesn't retry; its limit headers are the account's windows.
+	codex := newGate(guestPolicy, a, c).Refusal(noAccount, sdktranslator.FormatOpenAIResponse, []string{"claude"}, "gpt-6-luna")
+	codexBody := decodeRefusal(t, codex)
+	if codexBody.Error.Type != "usage_limit_reached" || codexBody.Error.Code != "spend_limit_reached" || codexBody.Error.Message != wantMessage {
+		t.Fatalf("Codex refusal = %+v, want usage_limit_reached spend_limit_reached with the message", codexBody)
+	}
+	wantLimits := map[string]string{
+		"X-Codex-Secondary-Used-Percent":   "85",
+		"X-Codex-Secondary-Window-Minutes": "10080",
+		"X-Codex-Secondary-Reset-At":       unix(resetA),
+		"X-Codex-Primary-Used-Percent":     "0",
+		"X-Codex-Primary-Window-Minutes":   "300",
+		"X-Codex-Primary-Reset-At":         unix(testNow.Add(100 * time.Hour)),
+	}
+	for name, want := range wantLimits {
+		if codex.Headers.Get(name) != want || codex.Addon.Get(name) != want {
+			t.Fatalf("%s = %q (Addon %q), want %q", name, codex.Headers.Get(name), codex.Addon.Get(name), want)
+		}
+	}
+	if codex.Headers.Get("Retry-After") != "151200" || codex.Addon.Get("Content-Type") != "" {
+		t.Fatalf("Codex refusal headers %v addon %v, want Retry-After 151200 and no Content-Type in Addon", codex.Headers, codex.Addon)
+	}
+
+	// Of two blocked accounts, the message describes the one that frees up first.
+	soon := testNow.Add(3 * time.Hour)
+	d := account("claude", testNow.Add(-time.Minute), claudeSignals("0.90", "0.40", soon, testNow.Add(2*time.Hour)))
+	two := decodeRefusal(t, newGate(guestPolicy, a, d).Refusal(noAccount, sdktranslator.FormatClaude, nil, "m"))
+	if !strings.Contains(two.Error.Message, "2 accounts are at or below") ||
+		!strings.Contains(two.Error.Message, "The first to free up has 10% of its weekly limit left until it resets at "+localTime(soon)+
+			", and 60% of its five-hour limit left until it resets at "+localTime(testNow.Add(2*time.Hour))+". Try again at "+localTime(soon)+".") {
+		t.Fatalf("message %q must describe the account that frees up first", two.Error.Message)
 	}
 
 	if newGate(guestPolicy, b, c).Refusal(noAccount, sdktranslator.FormatOpenAI, nil, "m") != nil {

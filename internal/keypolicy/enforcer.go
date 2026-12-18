@@ -310,19 +310,21 @@ func judge(policy Policy, provider string, quota coreauth.QuotaState, now time.T
 	return usableAt, reason
 }
 
-// Refusal turns CPA's "no account available" error into 429
-// key_reserve_exhausted when the gate blocked an account that could have
-// served the request. format is the request's source format, the value the
-// selector reads from the execution options: a decisions request counts only
-// accounts that serve the model on /v1/decisions, so it never waits for an
-// account that couldn't serve it. It returns nil when CPA's own error should
-// stand.
+// Refusal turns CPA's "no account available" error into a 429 when the gate
+// blocked an account that could have served the request. Its message names
+// the blocked account that frees up first, with its weekly and five-hour
+// windows in the server's local time. format is the request's source format,
+// the value the selector reads from the execution options: a decisions
+// request counts only accounts that serve the model on /v1/decisions, so it
+// never waits for an account that couldn't serve it. It returns nil when
+// CPA's own error should stand.
 func (g *Gate) Refusal(err error, format sdktranslator.Format, providers []string, model string) *interfaces.ErrorMessage {
 	if g == nil || err == nil || g.accounts == nil || !noAccountLeft(err) {
 		return nil
 	}
 	now := g.now()
 	var earliest time.Time
+	var first *coreauth.Auth // the blocked account that frees up first
 	blockedCount := 0
 	for _, auth := range g.accounts(providers, model) {
 		if format == sdktranslator.FormatOpenAIDecisions && !auth.ServesDecisions(model) {
@@ -333,8 +335,11 @@ func (g *Gate) Refusal(err error, format sdktranslator.Format, providers []strin
 			continue
 		}
 		blockedCount++
+		if first == nil {
+			first = auth
+		}
 		if !usableAt.IsZero() && (earliest.IsZero() || usableAt.Before(earliest)) {
-			earliest = usableAt
+			earliest, first = usableAt, auth
 		}
 	}
 	if blockedCount == 0 {
@@ -347,15 +352,81 @@ func (g *Gate) Refusal(err error, format sdktranslator.Format, providers []strin
 	}
 	message := fmt.Sprintf("no account is available to this API key for %s: %s at or below its %s.",
 		model, countAccounts(blockedCount), g.describeReserves())
+	windows, limits := accountWindows(first.Provider, g.readings.Quota(first), now)
+	if windows != "" {
+		subject := "That account"
+		if blockedCount > 1 {
+			subject = "The first to free up"
+		}
+		message += fmt.Sprintf(" %s has %s.", subject, windows)
+	}
 	var retryAfter time.Duration
 	if !earliest.IsZero() {
-		message += fmt.Sprintf(" The earliest resets at %s.", earliest.UTC().Format(time.RFC3339))
+		message += fmt.Sprintf(" Try again at %s.", localTime(earliest))
 		retryAfter = earliest.Sub(now)
 		if retryAfter < time.Second {
 			retryAfter = time.Second
 		}
 	}
-	return newRefusal(http.StatusTooManyRequests, "rate_limit_error", "key_reserve_exhausted", message, retryAfter)
+	codex := format == sdktranslator.FormatOpenAIResponse || format == sdktranslator.FormatCodex
+	errType, code := "rate_limit_error", "key_reserve_exhausted"
+	if codex {
+		// Codex shows the message of a 429 usage_limit_reached with code
+		// spend_limit_reached and never retries it. Any other 429 it retries
+		// after Retry-After, which can be days, without showing the message.
+		errType, code = "usage_limit_reached", "spend_limit_reached"
+	}
+	refusal := newRefusal(http.StatusTooManyRequests, errType, code, message, retryAfter)
+	refusal.Error.(*refusalError).reserve = true
+	if codex {
+		// Codex shows these as the limits left; the Responses WebSocket
+		// builds its error event's headers from Addon.
+		for name, values := range limits {
+			refusal.Headers[name] = values
+		}
+		refusal.Addon = limits
+	}
+	return refusal
+}
+
+// accountWindows describes the account's weekly and five-hour windows that
+// have a reading with a reset ahead, as "15% of its weekly limit left until
+// it resets at <local time>", and gives them as Codex limit headers: five
+// hours in the primary slot and the week in the secondary, as on a Codex
+// account. A reading older than freshFor still shows: it is the last one CPA
+// has.
+func accountWindows(provider string, quota coreauth.QuotaState, now time.Time) (string, http.Header) {
+	var parts []string
+	headers := http.Header{}
+	for _, w := range []struct {
+		window     Window
+		name, slot string
+		length     time.Duration
+	}{
+		{WindowWeekly, "weekly", "Secondary", 7 * 24 * time.Hour},
+		{WindowFiveHour, "five-hour", "Primary", 5 * time.Hour},
+	} {
+		reading := ReadWindow(provider, quota, w.window, 0, now)
+		if reading.ObservedAt.IsZero() || !reading.ResetAt.After(now) {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%.0f%% of its %s limit left until it resets at %s",
+			reading.LeftPercent, w.name, localTime(reading.ResetAt)))
+		keyspend.CodexWindowHeaders(headers, w.slot, 100-reading.LeftPercent, w.length, reading.ResetAt)
+	}
+	return strings.Join(parts, ", and "), headers
+}
+
+// localTime is t in the server's time zone (TZ), the one its users live in.
+func localTime(t time.Time) string {
+	return t.Local().Format("2006-01-02 15:04 MST")
+}
+
+// IsReserveRefusal reports whether err is a reserve refusal (Gate.Refusal),
+// whose limit headers are the blocked account's, not the key's.
+func IsReserveRefusal(err error) bool {
+	var refusal *refusalError
+	return errors.As(err, &refusal) && refusal.reserve
 }
 
 func countAccounts(n int) string {
@@ -437,8 +508,9 @@ type refusalDetail struct {
 // decision like a scheduler plugin's, so the WebSocket sends it as an error
 // event instead of closing as if the upstream had dropped.
 type refusalError struct {
-	status int
-	body   []byte
+	status  int
+	body    []byte
+	reserve bool // set by Gate.Refusal
 }
 
 func (e *refusalError) Error() string                      { return string(e.body) }

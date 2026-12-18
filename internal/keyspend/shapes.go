@@ -105,13 +105,18 @@ func Headers(c Client, w *Standing) http.Header {
 		h.Set("Anthropic-Ratelimit-Unified-Representative-Claim", "seven_day")
 		h.Set("Anthropic-Ratelimit-Unified-Reset", reset)
 	case ClientCodex:
-		h.Set("X-Codex-Secondary-Used-Percent", formatFloat(round(100*w.UsedFraction(), 2)))
-		h.Set("X-Codex-Secondary-Window-Minutes", strconv.Itoa(int(w.Kind.Length().Minutes())))
-		h.Set("X-Codex-Secondary-Reset-At", unix(w.ResetsAt()))
+		CodexWindowHeaders(h, "Secondary", 100*w.UsedFraction(), w.Kind.Length(), w.ResetsAt())
 	default:
 		return nil
 	}
 	return h
+}
+
+// CodexWindowHeaders sets one Codex limit window in slot "Primary" or "Secondary".
+func CodexWindowHeaders(h http.Header, slot string, usedPercent float64, length time.Duration, resetsAt time.Time) {
+	h.Set("X-Codex-"+slot+"-Used-Percent", formatFloat(round(usedPercent, 2)))
+	h.Set("X-Codex-"+slot+"-Window-Minutes", strconv.Itoa(int(length.Minutes())))
+	h.Set("X-Codex-"+slot+"-Reset-At", unix(resetsAt))
 }
 
 type claudeError struct {
