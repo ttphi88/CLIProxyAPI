@@ -89,6 +89,7 @@ type Expected struct {
 	LongSession    string      `json:"long_session"`
 	LongCalls      int         `json:"long_calls"`
 	ClaudeCode     CCExpect    `json:"claude_code"`
+	T3Title        string      `json:"t3_title"`       // a T3 Code title thread of two calls, left out of the thread list
 	PlainMessages  CCExpect    `json:"plain_messages"` // a tool-less Messages thread from another client: no side requests
 }
 
@@ -238,6 +239,7 @@ func (g *gen) traffic() {
 	g.backfillEvents(a.Add(-20*24*time.Hour), 25)
 	g.claudeCodeThread(TeamA, a.Add(-5*time.Hour))
 	g.plainMessagesThread(TeamB, a.Add(-4*time.Hour))
+	g.t3TitleThread(TeamA, a.Add(-3*time.Hour))
 	g.expected.Requests = len(g.records)
 	g.expected.Calls = len(g.calls)
 }
@@ -515,6 +517,28 @@ func (g *gen) plainMessagesThread(key string, start time.Time) {
 		t = t.Add(latency + 30*time.Second)
 	}
 	pe.Session, pe.Calls, pe.FirstPrompt, pe.LastReply = session, 3, prompt(0), reply(2)
+}
+
+// t3TitleThread adds T3 Code's title request as Claude Code sends it: a call
+// with T3's title prompt, then Claude Code's own title side call.
+func (g *gen) t3TitleThread(key string, at time.Time) {
+	const model = "claude-haiku-5-5"
+	session := g.newSession()
+	g.expected.T3Title = session
+	keyHash := reqlogdb.KeyHash(clientKey(key))
+	prompt := `Generate a title that will help the user recognize this T3 Code thread weeks later.\nReturn JSON with keys title and needsRefinement.`
+	for _, extra := range []string{`,"tools":` + claudeTools, ""} {
+		body := `{"model":"claude-haiku-5-5","max_tokens":1024,"system":` + claudeSystem + extra + `,"messages":[{"role":"user","content":"` + prompt + `"}]}`
+		tokens, raw := claudeTokens(g, 0)
+		requestID := g.newRequestID()
+		latency := time.Second
+		g.request(&reqlogdb.Record{Time: at, Duration: latency, RequestID: requestID, Method: "POST", URL: "/v1/messages", Status: 200, Model: model,
+			KeyHash: keyHash, Headers: headers(clientKey(key), "X-Claude-Code-Session-Id", session), Body: []byte(body),
+			Response: anthropicJSON(model, `{"type":"text","text":"{\"title\":\"Fixture title\"}"}`, tokens)})
+		g.call(&reqlogdb.Call{Time: at.Add(3 * time.Millisecond), RequestID: requestID, SessionID: session, KeyHash: keyHash, Model: model,
+			Provider: "claude", Tokens: tokens, Latency: latency}, raw)
+		at = at.Add(latency + time.Second)
+	}
 }
 
 // sideCall adds a one-call thread of claude-haiku-5-5, as a client makes for a
