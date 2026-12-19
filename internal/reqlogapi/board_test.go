@@ -76,13 +76,15 @@ func TestParseCallerKeys(t *testing.T) {
 // index. A plan line that scans calls or requests fails the test.
 func TestBoardPlansUseIndexes(t *testing.T) {
 	srv, _ := newTestServer(t)
-	list0, count0 := threadsSQL(0)
-	list2, count2 := threadsSQL(2)
+	list0, count0, cand0 := threadsSQL(0)
+	list2, count2, cand2 := threadsSQL(2)
 	statements := map[string][]any{
-		list0:          {"a", "b", "a", 25, 0},
-		count0:         {"a", "b", "a"},
-		list2:          {"k1", "k2", "a", "b", "a", 25, 0},
-		count2:         {"k1", "k2", "a", "b", "a"},
+		list0:          {"a", "b", "a", "[]", 25, 0},
+		count0:         {"a", "b", "a", "[]"},
+		cand0:          {"a", "b", "a", "[]"},
+		list2:          {"k1", "k2", "a", "b", "a", "[]", 25, 0},
+		count2:         {"k1", "k2", "a", "b", "a", "[]"},
+		cand2:          {"k1", "k2", "a", "b", "a", "[]"},
 		threadKeySQL:   {"s"},
 		keysSQL:        {"a"},
 		threadCallsSQL: {"s"},
@@ -115,7 +117,8 @@ func TestBoardPlansUseIndexes(t *testing.T) {
 			}
 		}
 		for _, line := range plan {
-			if name, ok := strings.CutPrefix(line, "SCAN "); ok && !withTables[name] {
+			// json_each reads the statement's JSON argument, not a stored table.
+			if name, ok := strings.CutPrefix(line, "SCAN "); ok && !withTables[name] && !strings.HasPrefix(name, "json_each ") {
 				t.Errorf("plan scans a table: %q\nplan: %q\n%s", line, plan, stmt)
 			}
 		}
@@ -160,6 +163,9 @@ func TestThreadsOnFixture(t *testing.T) {
 		}
 		if string(r.Session) == exp.LongSession {
 			long = &all.Threads[i]
+		}
+		if string(r.Session) == exp.T3Title {
+			t.Errorf("T3 Code title thread %s is listed", r.Session)
 		}
 	}
 	if long == nil {
@@ -360,8 +366,8 @@ func TestThreadsSkipCodexSubagents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	list, _ := threadsSQL(0)
-	rows, err := db.Query(list, "2026-12-14", "2026-12-15", "2026-12-14", 10, 0)
+	list, _, _ := threadsSQL(0)
+	rows, err := db.Query(list, "2026-12-14", "2026-12-15", "2026-12-14", "[]", 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

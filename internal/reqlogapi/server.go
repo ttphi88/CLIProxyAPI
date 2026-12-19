@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -79,6 +80,7 @@ type Server struct {
 	docs         []byte          // rendered once at startup
 	keys         CallerKeys
 	queryTimeout time.Duration
+	titleThreads sync.Map // SessionID -> bool: whether the thread is a T3 Code title thread
 }
 
 // New reads the callers' keys, opens both databases read-only and renders the

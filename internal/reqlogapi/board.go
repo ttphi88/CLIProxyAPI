@@ -41,13 +41,16 @@ var (
 	sessionIDRE = regexp.MustCompile(`^[0-9A-Za-z._:-]{1,128}$`)
 )
 
-// threadsSQL returns the list and count statements of GET /v1/threads for
-// nKeys keys (0: every key). Their arguments are the keys, From and To (the
-// index range), From again (the thread starts in the range), then for the
-// list LIMIT and OFFSET. Codex subagent threads are left out: approval
-// reviews (subagent "guardian") and memory consolidation, which Codex starts
-// on its own; the subagent kind is only in the request headers.
-func threadsSQL(nKeys int) (list, count string) {
+// threadsSQL returns the list, count and title-candidate statements of
+// GET /v1/threads for nKeys keys (0: every key). Their arguments are the keys,
+// From and To (the index range), From again (the thread starts in the range),
+// a JSON array of session ids to leave out, then for the list LIMIT and
+// OFFSET. Codex subagent threads are left out: approval reviews (subagent
+// "guardian") and memory consolidation, which Codex starts on its own; the
+// subagent kind is only in the request headers. candidates lists the threads
+// short enough to be a T3 Code title thread (2 calls seen for Claude, 2 or 3
+// for Codex); their content decides.
+func threadsSQL(nKeys int) (list, count, candidates string) {
 	src := "calls INDEXED BY calls_ts WHERE ts >= ? AND ts < ?"
 	if nKeys > 0 {
 		src = "calls INDEXED BY calls_key WHERE key_hash IN (?" + strings.Repeat(",?", nKeys-1) + ") AND ts >= ? AND ts < ?"
@@ -57,12 +60,63 @@ t AS (SELECT c.session_id, min(c.key_hash) AS key_hash, min(c.ts) AS first_ts, m
   count(*) AS calls, group_concat(DISTINCT c.model) AS models, coalesce(sum(c.total_tokens), 0) AS total_tokens
   FROM s CROSS JOIN calls c INDEXED BY calls_session ON c.session_id = s.session_id
   GROUP BY c.session_id HAVING count(*) > 1 AND min(c.ts) >= ?
-    AND count(CASE WHEN c.parent_session_id IS NOT NULL AND c.provider = 'codex' THEN 1 END) = 0)
+    AND count(CASE WHEN c.parent_session_id IS NOT NULL AND c.provider = 'codex' THEN 1 END) = 0
+    AND c.session_id NOT IN (SELECT value FROM json_each(?)))
 `
 	list = with + `SELECT session_id, key_hash, first_ts, last_ts, calls, models, total_tokens FROM t
 ORDER BY first_ts DESC, session_id LIMIT ? OFFSET ?`
 	count = with + `SELECT count(*) FROM t`
-	return list, count
+	candidates = with + `SELECT session_id FROM t WHERE calls <= 3`
+	return list, count, candidates
+}
+
+// t3TitlePrompt starts the prompt of T3 Code's title request. T3 sends it as
+// its own thread, which is not a conversation.
+const t3TitlePrompt = "Generate a title that will help the user recognize this T3 Code thread"
+
+// t3TitleThreads returns the candidates whose first turn is T3 Code's title
+// prompt, as a JSON array. A thread's first turn never changes, so each
+// verdict is cached; a first turn not yet in the request log is not.
+func (s *Server) t3TitleThreads(ctx context.Context, candidates string, args []any) (string, error) {
+	rows, err := s.store.DB().QueryContext(ctx, candidates, args...)
+	if err != nil {
+		return "", err
+	}
+	var sessions []SessionID
+	for rows.Next() {
+		var id SessionID
+		if err = rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		sessions = append(sessions, id)
+	}
+	_ = rows.Close()
+	if err = rows.Err(); err != nil {
+		return "", err
+	}
+	titles := []SessionID{}
+	for _, id := range sessions {
+		title, known := s.titleThreads.Load(id)
+		if !known {
+			head, errTurns := s.turns(ctx, TurnsRequest{Session: id, From: 1, Limit: 1, ItemChars: len(t3TitlePrompt)})
+			if errTurns != nil {
+				return "", errTurns
+			}
+			if len(head.Turns) == 0 || len(head.Turns[0].NewInput) == 0 {
+				continue
+			}
+			title = slices.ContainsFunc(head.Turns[0].NewInput, func(it Item) bool {
+				return it.Kind == ItemUserText && strings.HasPrefix(promptText(it.Text), t3TitlePrompt)
+			})
+			s.titleThreads.Store(id, title)
+		}
+		if title.(bool) {
+			titles = append(titles, id)
+		}
+	}
+	out, err := json.Marshal(titles)
+	return string(out), err
 }
 
 // threadKeySQL is the key of a thread's first call.
@@ -132,12 +186,17 @@ func (s *Server) handleThreads(c *gin.Context) {
 }
 
 func (s *Server) threads(ctx context.Context, req ThreadsRequest) (ThreadsPage, error) {
-	list, count := threadsSQL(len(req.Keys))
-	args := make([]any, 0, len(req.Keys)+5)
+	list, count, candidates := threadsSQL(len(req.Keys))
+	args := make([]any, 0, len(req.Keys)+6)
 	for _, k := range req.Keys {
 		args = append(args, string(k))
 	}
 	args = append(args, callTime(req.From), callTime(req.To), callTime(req.From))
+	titles, err := s.t3TitleThreads(ctx, candidates, append(args, "[]"))
+	if err != nil {
+		return ThreadsPage{}, err
+	}
+	args = append(args, titles)
 	page := ThreadsPage{Threads: []ThreadRow{}}
 	if err := s.store.DB().QueryRowContext(ctx, count, args...).Scan(&page.Total); err != nil {
 		return ThreadsPage{}, err
