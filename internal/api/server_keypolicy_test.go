@@ -61,6 +61,8 @@ var keyPolicyRoutes = map[string]routeDecision{
 	"POST /v1beta/models/*action":                   routeAllowed,
 	"POST /v1/images/generations":                   routeRefused,
 	"POST /v1/images/edits":                         routeRefused,
+	"POST /v1/files":                                routeRefused, // Codex video upload, like the video routes
+	"DELETE /v1/files/:file_id":                     routeRefused,
 	"POST /v1/videos":                               routeRefused,
 	"POST /v1/videos/generations":                   routeRefused,
 	"POST /v1/videos/edits":                         routeRefused,
