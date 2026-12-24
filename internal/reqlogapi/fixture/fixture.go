@@ -89,7 +89,7 @@ type Expected struct {
 	LongSession    string      `json:"long_session"`
 	LongCalls      int         `json:"long_calls"`
 	ClaudeCode     CCExpect    `json:"claude_code"`
-	T3Title        string      `json:"t3_title"`       // a T3 Code title thread of two calls, left out of the thread list
+	Titles         []string    `json:"titles"`         // title threads of T3 Code and another client, left out of the thread list
 	PlainMessages  CCExpect    `json:"plain_messages"` // a tool-less Messages thread from another client: no side requests
 }
 
@@ -239,7 +239,8 @@ func (g *gen) traffic() {
 	g.backfillEvents(a.Add(-20*24*time.Hour), 25)
 	g.claudeCodeThread(TeamA, a.Add(-5*time.Hour))
 	g.plainMessagesThread(TeamB, a.Add(-4*time.Hour))
-	g.t3TitleThread(TeamA, a.Add(-3*time.Hour))
+	g.t3TitleThreads(TeamA, a.Add(-3*time.Hour))
+	g.otherTitleThread(TeamB, a.Add(-150*time.Minute))
 	g.expected.Requests = len(g.records)
 	g.expected.Calls = len(g.calls)
 }
@@ -519,25 +520,68 @@ func (g *gen) plainMessagesThread(key string, start time.Time) {
 	pe.Session, pe.Calls, pe.FirstPrompt, pe.LastReply = session, 3, prompt(0), reply(2)
 }
 
-// t3TitleThread adds T3 Code's title request as Claude Code sends it: a call
-// with T3's title prompt, then Claude Code's own title side call.
-func (g *gen) t3TitleThread(key string, at time.Time) {
+// t3TitleThreads adds T3 Code's title requests as Claude Code sends them: a
+// call with T3's title prompt and Claude Code's own title side call, which are
+// sent together and logged in either order. The last thread's calls each fail
+// on one account before the next account answers.
+func (g *gen) t3TitleThreads(key string, at time.Time) {
+	const (
+		generate   = "Generate a title that will help the user recognize this T3 Code thread weeks later.\nReturn JSON with keys title and needsRefinement."
+		regenerate = "Regenerate the title for an existing T3 Code thread so the user can recognize it weeks later.\nThe previous title was \"Fixture title\"."
+	)
+	g.t3TitleThread(key, at, generate, false, false)
+	g.t3TitleThread(key, at.Add(time.Minute), generate, true, false)
+	g.t3TitleThread(key, at.Add(2*time.Minute), regenerate, true, false)
+	g.t3TitleThread(key, at.Add(3*time.Minute), regenerate, false, true)
+}
+
+func (g *gen) t3TitleThread(key string, at time.Time, prompt string, sideFirst, failover bool) {
 	const model = "claude-haiku-5-5"
 	session := g.newSession()
-	g.expected.T3Title = session
+	g.expected.Titles = append(g.expected.Titles, session)
 	keyHash := reqlogdb.KeyHash(clientKey(key))
-	prompt := `Generate a title that will help the user recognize this T3 Code thread weeks later.\nReturn JSON with keys title and needsRefinement.`
-	for _, extra := range []string{`,"tools":` + claudeTools, ""} {
-		body := `{"model":"claude-haiku-5-5","max_tokens":1024,"system":` + claudeSystem + extra + `,"messages":[{"role":"user","content":"` + prompt + `"}]}`
+	calls := []struct{ tools, prompt string }{
+		{`,"tools":` + claudeTools, prompt},
+		{`,"tools":[]`, "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n<session>\n" + prompt + "\n</session>"},
+	}
+	if sideFirst {
+		calls[0], calls[1] = calls[1], calls[0]
+	}
+	for _, c := range calls {
+		body := `{"model":` + q(model) + `,"max_tokens":1024,"system":` + claudeSystem + c.tools + `,"messages":[{"role":"user","content":` + q(c.prompt) + `}]}`
 		tokens, raw := claudeTokens(g, 0)
 		requestID := g.newRequestID()
 		latency := time.Second
 		g.request(&reqlogdb.Record{Time: at, Duration: latency, RequestID: requestID, Method: "POST", URL: "/v1/messages", Status: 200, Model: model,
 			KeyHash: keyHash, Headers: headers(clientKey(key), "X-Claude-Code-Session-Id", session), Body: []byte(body),
 			Response: anthropicJSON(model, `{"type":"text","text":"{\"title\":\"Fixture title\"}"}`, tokens)})
+		if failover {
+			g.call(&reqlogdb.Call{Time: at.Add(2 * time.Millisecond), RequestID: requestID, SessionID: session, KeyHash: keyHash, Model: model,
+				Provider: "claude", Failed: true, FailStatus: 403}, 0)
+		}
 		g.call(&reqlogdb.Call{Time: at.Add(3 * time.Millisecond), RequestID: requestID, SessionID: session, KeyHash: keyHash, Model: model,
 			Provider: "claude", Tokens: tokens, Latency: latency}, raw)
 		at = at.Add(latency + time.Second)
+	}
+}
+
+// otherTitleThread adds two tool-less title requests of a client that isn't T3
+// Code or Claude Code, under one session id.
+func (g *gen) otherTitleThread(key string, at time.Time) {
+	const model = "claude-haiku-5-5"
+	session := g.newSession()
+	g.expected.Titles = append(g.expected.Titles, session)
+	keyHash := reqlogdb.KeyHash(clientKey(key))
+	body := `{"model":` + q(model) + `,"max_tokens":1024,"messages":[{"role":"user","content":"You are coming up with a succinct title and git branch name for a synthetic session."}]}`
+	for range 2 {
+		tokens, raw := claudeTokens(g, 0)
+		requestID := g.newRequestID()
+		g.request(&reqlogdb.Record{Time: at, Duration: time.Second, RequestID: requestID, Method: "POST", URL: "/v1/messages", Status: 200, Model: model,
+			KeyHash: keyHash, Headers: withUserAgent(headers(clientKey(key), "X-Session-Id", session), "curl/8.7.1"), Body: []byte(body),
+			Response: anthropicJSON(model, `{"type":"text","text":"Fixture title"}`, tokens)})
+		g.call(&reqlogdb.Call{Time: at.Add(3 * time.Millisecond), RequestID: requestID, SessionID: session, KeyHash: keyHash, Model: model,
+			Provider: "claude", Tokens: tokens, Latency: time.Second}, raw)
+		at = at.Add(time.Minute)
 	}
 }
 

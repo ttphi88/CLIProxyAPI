@@ -48,8 +48,9 @@ var (
 // OFFSET. Codex subagent threads are left out: approval reviews (subagent
 // "guardian") and memory consolidation, which Codex starts on its own; the
 // subagent kind is only in the request headers. candidates lists the threads
-// short enough to be a T3 Code title thread (2 calls seen for Claude, 2 or 3
-// for Codex); their content decides.
+// short enough to be a title thread (2 or 3 answered calls seen); their
+// content decides. Failed calls don't count, because CPA logs one for each
+// account it tries before the one that answers.
 func threadsSQL(nKeys int) (list, count, candidates string) {
 	src := "calls INDEXED BY calls_ts WHERE ts >= ? AND ts < ?"
 	if nKeys > 0 {
@@ -57,7 +58,7 @@ func threadsSQL(nKeys int) (list, count, candidates string) {
 	}
 	with := `WITH s AS (SELECT DISTINCT session_id FROM ` + src + ` AND session_id IS NOT NULL),
 t AS (SELECT c.session_id, min(c.key_hash) AS key_hash, min(c.ts) AS first_ts, max(c.ts) AS last_ts,
-  count(*) AS calls, group_concat(DISTINCT c.model) AS models, coalesce(sum(c.total_tokens), 0) AS total_tokens
+  count(*) AS calls, sum(coalesce(c.failed, 0) = 0) AS answered, group_concat(DISTINCT c.model) AS models, coalesce(sum(c.total_tokens), 0) AS total_tokens
   FROM s CROSS JOIN calls c INDEXED BY calls_session ON c.session_id = s.session_id
   GROUP BY c.session_id HAVING count(*) > 1 AND min(c.ts) >= ?
     AND count(CASE WHEN c.parent_session_id IS NOT NULL AND c.provider = 'codex' THEN 1 END) = 0
@@ -66,18 +67,24 @@ t AS (SELECT c.session_id, min(c.key_hash) AS key_hash, min(c.ts) AS first_ts, m
 	list = with + `SELECT session_id, key_hash, first_ts, last_ts, calls, models, total_tokens FROM t
 ORDER BY first_ts DESC, session_id LIMIT ? OFFSET ?`
 	count = with + `SELECT count(*) FROM t`
-	candidates = with + `SELECT session_id FROM t WHERE calls <= 3`
+	candidates = with + `SELECT session_id FROM t WHERE answered <= 3`
 	return list, count, candidates
 }
 
-// t3TitlePrompt starts the prompt of T3 Code's title request. T3 sends it as
-// its own thread, which is not a conversation.
-const t3TitlePrompt = "Generate a title that will help the user recognize this T3 Code thread"
+// titlePrompts start the prompts of title requests that a client sends as their
+// own thread, which is not a conversation.
+var titlePrompts = []string{
+	"Generate a title that will help the user recognize this T3 Code thread", // T3 Code's textGenerationPrompts.ts
+	"Regenerate the title for an existing T3 Code thread",                    // the same file
+	"You are coming up with a succinct title",                                // another client, not identified
+}
 
-// t3TitleThreads returns the candidates whose first turn is T3 Code's title
-// prompt, as a JSON array. A thread's first turn never changes, so each
-// verdict is cached; a first turn not yet in the request log is not.
-func (s *Server) t3TitleThreads(ctx context.Context, candidates string, args []any) (string, error) {
+// titleSessions returns the candidates whose first real turn is a title
+// prompt, as a JSON array. Claude Code sends its own title side request
+// at the same time, so side requests are skipped. A thread's first real turn
+// never changes, so each verdict is cached; a turn not yet in the request log
+// gives none.
+func (s *Server) titleSessions(ctx context.Context, candidates string, args []any) (string, error) {
 	rows, err := s.store.DB().QueryContext(ctx, candidates, args...)
 	if err != nil {
 		return "", err
@@ -99,16 +106,15 @@ func (s *Server) t3TitleThreads(ctx context.Context, candidates string, args []a
 	for _, id := range sessions {
 		title, known := s.titleThreads.Load(id)
 		if !known {
-			head, errTurns := s.turns(ctx, TurnsRequest{Session: id, From: 1, Limit: 1, ItemChars: len(t3TitlePrompt)})
+			head, errTurns := s.turns(ctx, TurnsRequest{Session: id, From: 1, Limit: maxLookBack, ItemChars: previewChars})
 			if errTurns != nil {
 				return "", errTurns
 			}
-			if len(head.Turns) == 0 || len(head.Turns[0].NewInput) == 0 {
+			first := slices.IndexFunc(head.Turns, func(t Turn) bool { return !t.Side && len(t.NewInput) > 0 })
+			if first < 0 {
 				continue
 			}
-			title = slices.ContainsFunc(head.Turns[0].NewInput, func(it Item) bool {
-				return it.Kind == ItemUserText && strings.HasPrefix(promptText(it.Text), t3TitlePrompt)
-			})
+			title = slices.ContainsFunc(head.Turns[first].NewInput, isTitlePrompt)
 			s.titleThreads.Store(id, title)
 		}
 		if title.(bool) {
@@ -117,6 +123,12 @@ func (s *Server) t3TitleThreads(ctx context.Context, candidates string, args []a
 	}
 	out, err := json.Marshal(titles)
 	return string(out), err
+}
+
+func isTitlePrompt(it Item) bool {
+	return it.Kind == ItemUserText && slices.ContainsFunc(titlePrompts, func(p string) bool {
+		return strings.HasPrefix(promptText(it.Text), p)
+	})
 }
 
 // threadKeySQL is the key of a thread's first call.
@@ -192,7 +204,7 @@ func (s *Server) threads(ctx context.Context, req ThreadsRequest) (ThreadsPage, 
 		args = append(args, string(k))
 	}
 	args = append(args, callTime(req.From), callTime(req.To), callTime(req.From))
-	titles, err := s.t3TitleThreads(ctx, candidates, append(args, "[]"))
+	titles, err := s.titleSessions(ctx, candidates, append(args, "[]"))
 	if err != nil {
 		return ThreadsPage{}, err
 	}

@@ -114,7 +114,7 @@ type ThreadsRequest struct {
 }
 
 // ThreadRow is one thread of GET /v1/threads. Threads of one call, such as
-// title and quota side calls, and T3 Code's title threads are left out.
+// title and quota side calls, and title threads (titlePrompts) are left out.
 type ThreadRow struct {
 	Session     SessionID `json:"session_id"`
 	Key         KeyHash   `json:"key_hash"`

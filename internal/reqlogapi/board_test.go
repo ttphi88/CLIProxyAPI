@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -164,8 +165,8 @@ func TestThreadsOnFixture(t *testing.T) {
 		if string(r.Session) == exp.LongSession {
 			long = &all.Threads[i]
 		}
-		if string(r.Session) == exp.T3Title {
-			t.Errorf("T3 Code title thread %s is listed", r.Session)
+		if slices.Contains(exp.Titles, string(r.Session)) {
+			t.Errorf("title thread %s is listed", r.Session)
 		}
 	}
 	if long == nil {
@@ -356,9 +357,9 @@ func TestThreadsSkipCodexSubagents(t *testing.T) {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
-		`CREATE TABLE calls (ts TEXT, session_id TEXT, parent_session_id TEXT, key_hash TEXT, model TEXT, provider TEXT, total_tokens INTEGER)`,
+		`CREATE TABLE calls (ts TEXT, session_id TEXT, parent_session_id TEXT, key_hash TEXT, model TEXT, provider TEXT, total_tokens INTEGER, failed INTEGER)`,
 		`CREATE INDEX calls_ts ON calls(ts)`, `CREATE INDEX calls_session ON calls(session_id, ts)`, `CREATE INDEX calls_key ON calls(key_hash, ts)`,
-		`INSERT INTO calls VALUES ('2026-12-14T01', 'main', NULL, 'k', 'm', 'codex', 1), ('2026-12-14T02', 'main', NULL, 'k', 'm', 'codex', 1),
+		`INSERT INTO calls (ts, session_id, parent_session_id, key_hash, model, provider, total_tokens) VALUES ('2026-12-14T01', 'main', NULL, 'k', 'm', 'codex', 1), ('2026-12-14T02', 'main', NULL, 'k', 'm', 'codex', 1),
 		  ('2026-12-14T03', 'review', 'main', 'k', 'm', 'codex', 1), ('2026-12-14T04', 'review', 'main', 'k', 'm', 'codex', 1),
 		  ('2026-12-14T05', 'sub', 'other', 'k', 'm', 'claude', 1), ('2026-12-14T06', 'sub', 'other', 'k', 'm', 'claude', 1)`,
 	} {
